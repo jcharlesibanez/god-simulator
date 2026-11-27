@@ -1,0 +1,509 @@
+//! Panels and dialogs.
+
+use crate::saves;
+use crate::state::{Game, Tool, random_seed};
+use bevy_egui::egui::{self, Color32, RichText};
+use worldgen::render::MapMode;
+use worldgen::{FeatureKind, WorldSize};
+
+pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
+    egui::Panel::top("top_bar").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("God Simulator").strong());
+            ui.separator();
+            if ui.button("New world…").clicked() {
+                game.new_world.open = true;
+            }
+            let has_world = game.world.is_some();
+            if ui.button("Save / Load…").clicked() {
+                game.files.open = true;
+            }
+            if ui.add_enabled(has_world, egui::Button::new("Atlas")).clicked() {
+                game.atlas_open = !game.atlas_open;
+            }
+            ui.separator();
+
+            ui.label("Map:");
+            ui.selectable_value(&mut game.mode, MapMode::Terrain, "🌍 Terrain (1)");
+            ui.selectable_value(&mut game.mode, MapMode::Political, "🗺 Political (2)");
+            ui.separator();
+
+            ui.label("Tool:");
+            ui.selectable_value(&mut game.tool, Tool::Select, "Select (Q)");
+            ui.selectable_value(&mut game.tool, Tool::Raise, "Raise land (E)");
+            ui.selectable_value(&mut game.tool, Tool::Lower, "Lower land (R)");
+            if game.tool != Tool::Select {
+                ui.add(egui::Slider::new(&mut game.brush_radius, 1.0..=40.0).text("radius"));
+                ui.add(
+                    egui::Slider::new(&mut game.brush_strength, 100.0..=6000.0)
+                        .logarithmic(true)
+                        .text("m/s"),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("?").on_hover_text("Controls").clicked() {
+                    game.help_open = !game.help_open;
+                }
+            });
+        });
+    });
+}
+
+pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
+    egui::Panel::bottom("status").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let Some(w) = &game.world else {
+                ui.label("No world yet");
+                return;
+            };
+            if let Some(i) = game.hover {
+                let g = w.grid;
+                let (x, y) = g.xy(i);
+                let lat = g.lat_deg(y);
+                let lon = g.lon(x).to_degrees();
+                ui.label(format!(
+                    "{:.1}°{} {:.1}°{}",
+                    lat.abs(),
+                    if lat >= 0.0 { "N" } else { "S" },
+                    lon.abs(),
+                    if lon >= 0.0 { "E" } else { "W" }
+                ));
+                ui.separator();
+                let e = w.elevation[i];
+                if w.lake[i] {
+                    ui.label(format!("Lake, depth {:.0} m", w.surface[i] - e));
+                } else if e <= 0.0 {
+                    ui.label(format!("Depth {:.0} m", -e));
+                } else {
+                    ui.label(format!("Elevation {:.0} m", e));
+                }
+                ui.separator();
+                ui.label(format!("{:.1} °C", w.temperature[i]));
+                ui.separator();
+                ui.label(w.biome[i].name());
+                if w.is_river(i) {
+                    ui.label("· river");
+                }
+                ui.separator();
+                if let Some(f) = w.feature_at(i) {
+                    ui.label(RichText::new(&f.name).strong());
+                    ui.label(format!("({})", f.kind.label().to_lowercase()));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "seed {} · {}×{}",
+                        w.params.seed, w.grid.width, w.grid.height
+                    ))
+                    .weak(),
+                );
+            });
+        });
+    });
+}
+
+/// Right-hand panel for the selected feature: info + rename.
+pub fn selection_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
+    let (Some(sel), Some(world)) = (game.selection, game.world.as_ref()) else {
+        return;
+    };
+    let Some(f) = world.features.get(sel as usize).cloned() else {
+        game.selection = None;
+        return;
+    };
+    let busy = game.recompute_job.is_some() || game.derived_dirty;
+    let mut rename: Option<String> = None;
+    let mut close = false;
+    egui::Panel::right("selection").resizable(false).default_size(260.0).show(ui, |ui| {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.heading(&f.name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.label(RichText::new(f.kind.label()).color(kind_color(f.kind)));
+        ui.add_space(4.0);
+        ui.label(format!("Area: {} km²", thousands(f.area_km2)));
+        if f.custom_name {
+            ui.label(RichText::new("Named by you").weak());
+        }
+        ui.separator();
+        ui.label("Rename");
+        let edit = ui.add_enabled(
+            !busy,
+            egui::TextEdit::singleline(&mut game.rename_buf).hint_text("New name"),
+        );
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            let apply = ui.add_enabled(!busy, egui::Button::new("Apply")).clicked();
+            if (apply || enter) && !game.rename_buf.trim().is_empty() {
+                rename = Some(game.rename_buf.clone());
+            }
+            if ui.button("Revert").clicked() {
+                game.rename_buf = f.name.clone();
+            }
+        });
+        if busy {
+            ui.label(RichText::new("Wait for the map to finish updating…").weak());
+        }
+        ui.add_space(8.0);
+        if ui.button("Centre map here").clicked() {
+            game.center_on = Some(f.anchor);
+        }
+    });
+    if let Some(name) = rename {
+        if let Some(w) = game.world.as_mut() {
+            w.rename(sel, name.trim());
+        }
+        game.toast(format!("Renamed to {}", name.trim()), now);
+    }
+    if close {
+        game.selection = None;
+    }
+}
+
+pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
+    if !game.atlas_open {
+        return;
+    }
+    let Some(world) = game.world.as_ref() else { return };
+    let mut open = game.atlas_open;
+    let mut pick: Option<u32> = None;
+    egui::Window::new("Atlas")
+        .open(&mut open)
+        .default_size([300.0, 420.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Filter");
+                ui.text_edit_singleline(&mut game.atlas_filter);
+            });
+            ui.separator();
+            let filter = game.atlas_filter.to_lowercase();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for kind in [
+                    FeatureKind::Continent,
+                    FeatureKind::Ocean,
+                    FeatureKind::Sea,
+                    FeatureKind::Island,
+                    FeatureKind::Lake,
+                ] {
+                    let mut items: Vec<_> = world
+                        .features
+                        .iter()
+                        .filter(|f| f.kind == kind && f.cells >= 4)
+                        .filter(|f| filter.is_empty() || f.name.to_lowercase().contains(&filter))
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    items.sort_by(|a, b| b.cells.cmp(&a.cells));
+                    egui::CollapsingHeader::new(format!("{}s ({})", kind.label(), items.len()))
+                        .default_open(matches!(kind, FeatureKind::Continent | FeatureKind::Ocean))
+                        .show(ui, |ui| {
+                            for f in items {
+                                let sel = game.selection == Some(f.id);
+                                if ui
+                                    .selectable_label(sel, &f.name)
+                                    .on_hover_text(format!("{} km²", thousands(f.area_km2)))
+                                    .clicked()
+                                {
+                                    pick = Some(f.id);
+                                }
+                            }
+                        });
+                }
+            });
+        });
+    game.atlas_open = open;
+    if let Some(id) = pick {
+        let anchor = game.world.as_ref().unwrap().features[id as usize].anchor;
+        game.select(Some(id));
+        game.center_on = Some(anchor);
+    }
+}
+
+pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
+    if !game.new_world.open {
+        return;
+    }
+    let mut open = true;
+    let mut go = false;
+    let d = &mut game.new_world;
+    egui::Window::new("New world")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            egui::Grid::new("params").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Seed");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut d.seed_text).desired_width(120.0));
+                    if ui.button("🎲").on_hover_text("Random seed").clicked() {
+                        d.seed_text = random_seed().to_string();
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Size");
+                egui::ComboBox::from_id_salt("size")
+                    .selected_text(d.params.size.label())
+                    .show_ui(ui, |ui| {
+                        for s in WorldSize::ALL {
+                            ui.selectable_value(&mut d.params.size, s, s.label());
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Ocean coverage");
+                let mut pct = d.params.ocean_fraction * 100.0;
+                ui.add(egui::Slider::new(&mut pct, 10.0..=95.0).suffix(" %"));
+                d.params.ocean_fraction = pct / 100.0;
+                ui.end_row();
+
+                ui.label("Tectonic plates");
+                ui.add(egui::Slider::new(&mut d.params.plates, 4..=40));
+                ui.end_row();
+
+                ui.label("Continental plates");
+                let max = d.params.plates;
+                ui.add(egui::Slider::new(&mut d.params.continents, 1..=max));
+                ui.end_row();
+
+                ui.label("Climate");
+                ui.add(
+                    egui::Slider::new(&mut d.params.temperature_offset, -15.0..=10.0)
+                        .suffix(" °C")
+                        .text("vs Earth-like"),
+                );
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Generate").strong()).clicked() {
+                    go = true;
+                }
+                if ui.button("Reset to defaults").clicked() {
+                    let seed = d.params.seed;
+                    d.params = worldgen::WorldParams { seed, ..Default::default() };
+                }
+            });
+        });
+    if go {
+        // Accept numbers directly; hash anything else so words work as seeds.
+        let seed = d.seed_text.trim().parse::<u64>().unwrap_or_else(|_| {
+            d.seed_text.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ b as u64).wrapping_mul(0x100000001b3)
+            })
+        });
+        d.params.seed = seed;
+        d.params.continents = d.params.continents.min(d.params.plates);
+        let params = d.params.clone();
+        game.new_world.open = false;
+        game.start_generation(params);
+    } else {
+        game.new_world.open = open;
+    }
+}
+
+pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
+    if !game.files.open {
+        return;
+    }
+    let mut open = true;
+    let mut save_to: Option<std::path::PathBuf> = None;
+    let mut load_from: Option<std::path::PathBuf> = None;
+    egui::Window::new("Save / Load")
+        .open(&mut open)
+        .collapsible(false)
+        .default_size([380.0, 360.0])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if game.world.is_some() {
+                ui.heading("Save");
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut game.files.save_name);
+                    if ui.button("Save").clicked() {
+                        let path = saves::path_for(&game.files.save_name);
+                        if path.exists()
+                            && game.files.confirm_overwrite.as_deref() != Some(&*game.files.save_name)
+                        {
+                            game.files.confirm_overwrite = Some(game.files.save_name.clone());
+                        } else {
+                            save_to = Some(path);
+                        }
+                    }
+                });
+                if let Some(name) = &game.files.confirm_overwrite {
+                    if *name == game.files.save_name {
+                        ui.colored_label(
+                            Color32::from_rgb(255, 200, 90),
+                            "A save with this name exists. Click Save again to overwrite.",
+                        );
+                    }
+                }
+                ui.separator();
+            }
+            ui.heading("Load");
+            let list = saves::list();
+            if list.is_empty() {
+                ui.label(RichText::new("No saves yet.").weak());
+            }
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for s in list {
+                    ui.horizontal(|ui| {
+                        if ui.button("Load").clicked() {
+                            load_from = Some(s.path.clone());
+                        }
+                        ui.label(RichText::new(&s.name).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {:.1} MB",
+                                saves::ago(s.modified),
+                                s.size as f64 / 1e6
+                            ))
+                            .weak(),
+                        );
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Folder: {}", saves::save_dir().display())).weak().small());
+        });
+    game.files.open = open;
+
+    if let Some(path) = save_to {
+        if game.recompute_job.is_some() || game.derived_dirty {
+            game.toast("Wait for the map to finish updating, then save.", now);
+        } else if let Some(w) = &game.world {
+            match worldgen::save::save_file(&path, w) {
+                Ok(()) => {
+                    game.toast(format!("Saved {}", path.file_stem().unwrap().to_string_lossy()), now);
+                    game.files.confirm_overwrite = None;
+                    game.files.open = false;
+                }
+                Err(e) => game.toast(format!("Save failed: {e}"), now),
+            }
+        }
+    }
+    if let Some(path) = load_from {
+        match worldgen::save::load_file(&path) {
+            Ok(w) => {
+                game.set_world(w);
+                game.files.save_name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                game.files.open = false;
+                game.toast("World loaded", now);
+            }
+            Err(e) => game.toast(format!("Load failed: {e}"), now),
+        }
+    }
+}
+
+pub fn progress_overlay(ctx: &egui::Context, game: &Game) {
+    let Some(job) = &game.gen_job else { return };
+    let (stage, frac) = job.progress();
+    egui::Window::new("Creating world")
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.vertical_centered(|ui| {
+                ui.heading("Creating world");
+                ui.add_space(6.0);
+                ui.add(egui::ProgressBar::new(frac).animate(true));
+                ui.label(format!("{stage}…"));
+            });
+        });
+    ctx.request_repaint();
+}
+
+pub fn help_window(ctx: &egui::Context, game: &mut Game) {
+    let mut open = game.help_open;
+    egui::Window::new("Controls").open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Grid::new("help").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            for (k, v) in [
+                ("Scroll", "Zoom"),
+                ("Right/middle drag", "Pan (left drag too, in Select)"),
+                ("WASD / arrows", "Pan"),
+                ("1 / 2", "Terrain / political map"),
+                ("Q / E / R", "Select / raise / lower land"),
+                ("Click", "Select an ocean, sea, lake or landmass"),
+                ("Esc", "Clear selection"),
+            ] {
+                ui.label(RichText::new(k).strong());
+                ui.label(v);
+                ui.end_row();
+            }
+        });
+    });
+    game.help_open = open;
+}
+
+pub fn toast(ctx: &egui::Context, game: &mut Game, now: f64) {
+    if let Some((msg, t)) = &game.toast {
+        if now - t > 3.0 {
+            game.toast = None;
+            return;
+        }
+        egui::Area::new("toast".into())
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 48.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(msg.as_str());
+                });
+            });
+        ctx.request_repaint();
+    }
+}
+
+pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
+    if ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    ctx.input(|i| {
+        if i.key_pressed(egui::Key::Num1) {
+            game.mode = MapMode::Terrain;
+        }
+        if i.key_pressed(egui::Key::Num2) {
+            game.mode = MapMode::Political;
+        }
+        if i.key_pressed(egui::Key::Q) {
+            game.tool = Tool::Select;
+        }
+        if i.key_pressed(egui::Key::E) {
+            game.tool = Tool::Raise;
+        }
+        if i.key_pressed(egui::Key::R) {
+            game.tool = Tool::Lower;
+        }
+        if i.key_pressed(egui::Key::Escape) {
+            game.selection = None;
+        }
+    });
+}
+
+fn kind_color(k: FeatureKind) -> Color32 {
+    if k.is_water() {
+        Color32::from_rgb(120, 170, 230)
+    } else {
+        Color32::from_rgb(200, 180, 120)
+    }
+}
+
+fn thousands(v: f64) -> String {
+    let s = format!("{:.0}", v);
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}

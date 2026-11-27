@@ -1,0 +1,269 @@
+//! The map: drawing, pan/zoom, picking, brushing and labels.
+//!
+//! The world texture uses `Repeat` wrapping, so the east-west wrap is just a
+//! UV rectangle that runs past [0, 1] horizontally.
+
+use crate::state::{Game, Tool};
+use bevy_egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use worldgen::render::MapMode;
+use worldgen::{FeatureKind, World};
+
+const MAX_ZOOM: f32 = 40.0;
+
+pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
+    let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+    let rect = resp.rect;
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(12, 16, 24));
+
+    let Some(world) = game.world.as_mut() else {
+        return;
+    };
+    let (w, h) = (world.grid.width as f32, world.grid.height as f32);
+    let view = &mut game.view;
+
+    // --- Fit / clamp zoom so the map always fills the viewport vertically ---
+    let min_zoom = rect.height() / h;
+    if view.needs_fit {
+        view.zoom = min_zoom;
+        view.cx = w / 2.0;
+        view.cy = h / 2.0;
+        view.needs_fit = false;
+    }
+    if let Some((x, y)) = game.center_on.take() {
+        view.cx = x as f32 + 0.5;
+        view.cy = y as f32 + 0.5;
+        view.zoom = view.zoom.max(min_zoom * 2.5);
+    }
+
+    // --- Input ---
+    let ctx = ui.ctx().clone();
+    let pointer = resp.hover_pos();
+    if let Some(p) = pointer {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0 {
+            let before = screen_to_world(view.cx, view.cy, view.zoom, rect, p);
+            view.zoom = (view.zoom * (scroll * 0.0025).exp()).clamp(min_zoom, MAX_ZOOM);
+            view.cx = before.x - (p.x - rect.center().x) / view.zoom;
+            view.cy = before.y - (p.y - rect.center().y) / view.zoom;
+        }
+    }
+    let pan_drag = resp.dragged_by(egui::PointerButton::Secondary)
+        || resp.dragged_by(egui::PointerButton::Middle)
+        || (game.tool == Tool::Select && resp.dragged_by(egui::PointerButton::Primary));
+    if pan_drag {
+        let d = resp.drag_delta();
+        view.cx -= d.x / view.zoom;
+        view.cy -= d.y / view.zoom;
+    }
+    if !ctx.egui_wants_keyboard_input() {
+        let speed = 600.0 * dt / view.zoom;
+        ui.input(|i| {
+            if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) {
+                view.cx -= speed;
+            }
+            if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) {
+                view.cx += speed;
+            }
+            if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) {
+                view.cy -= speed;
+            }
+            if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) {
+                view.cy += speed;
+            }
+        });
+    }
+    view.zoom = view.zoom.clamp(min_zoom, MAX_ZOOM);
+    view.cx = view.cx.rem_euclid(w);
+    let half_h = rect.height() / 2.0 / view.zoom;
+    view.cy = view.cy.clamp(half_h, (h - half_h).max(half_h));
+
+    let (cx, cy, zoom) = (view.cx, view.cy, view.zoom);
+    let cell_at = |p: Pos2| -> Option<(f32, f32, usize)> {
+        let wp = screen_to_world(cx, cy, zoom, rect, p);
+        if wp.y < 0.0 || wp.y >= h {
+            return None;
+        }
+        let x = wp.x.rem_euclid(w);
+        let i = world.grid.idx(x as usize, wp.y as usize);
+        Some((x, wp.y, i))
+    };
+
+    game.hover = pointer.and_then(|p| cell_at(p).map(|c| c.2));
+
+    match game.tool {
+        Tool::Select => {
+            if resp.clicked() {
+                if let Some((_, _, i)) = resp.interact_pointer_pos().and_then(cell_at) {
+                    let id = world.feature_of[i];
+                    game.selection = Some(id);
+                    game.rename_buf = world.features[id as usize].name.clone();
+                }
+            }
+        }
+        Tool::Raise | Tool::Lower => {
+            let painting = resp.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+            if painting {
+                if let Some((x, y, _)) = pointer.and_then(cell_at) {
+                    let sign = if game.tool == Tool::Raise { 1.0 } else { -1.0 };
+                    let r = game.brush_radius;
+                    world.apply_brush(x, y, r, sign * game.brush_strength * dt.min(0.1));
+                    let y0 = (y - r - 2.0).max(0.0) as usize;
+                    let y1 = (y + r + 3.0) as usize;
+                    game.layers.update_rows(world, game.mode, y0, y1);
+                    game.brushing = true;
+                }
+            } else if game.brushing {
+                game.brushing = false;
+                game.derived_dirty = true;
+            }
+        }
+    }
+
+    // --- Draw ---
+    let tex = game.layers.texture(&ctx, world, game.mode);
+    let uv = Rect::from_min_max(
+        egui::pos2(
+            (cx - rect.width() / 2.0 / zoom) / w,
+            (cy - rect.height() / 2.0 / zoom) / h,
+        ),
+        egui::pos2(
+            (cx + rect.width() / 2.0 / zoom) / w,
+            (cy + rect.height() / 2.0 / zoom) / h,
+        ),
+    );
+    painter.image(tex, rect, uv, Color32::WHITE);
+    if let Some(sel) = game.selection {
+        let stex = game.layers.selection(&ctx, world, sel);
+        painter.image(stex, rect, uv, Color32::WHITE);
+    }
+
+    draw_labels(&painter, world, game.mode, game.selection, cx, cy, zoom, rect);
+
+    // Brush cursor.
+    if game.tool != Tool::Select {
+        if let Some(p) = pointer {
+            let color = if game.tool == Tool::Raise {
+                Color32::from_rgb(255, 200, 80)
+            } else {
+                Color32::from_rgb(90, 170, 255)
+            };
+            painter.circle_stroke(p, game.brush_radius * zoom, Stroke::new(1.5, color));
+        }
+    }
+
+    if game.recompute_job.is_some() || game.derived_dirty {
+        painter.text(
+            rect.right_bottom() + Vec2::new(-12.0, -10.0),
+            Align2::RIGHT_BOTTOM,
+            "Updating climate & rivers…",
+            FontId::proportional(14.0),
+            Color32::from_rgb(255, 230, 150),
+        );
+    }
+    let _ = now;
+}
+
+fn screen_to_world(cx: f32, cy: f32, zoom: f32, rect: Rect, p: Pos2) -> Pos2 {
+    egui::pos2(
+        cx + (p.x - rect.center().x) / zoom,
+        cy + (p.y - rect.center().y) / zoom,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_labels(
+    painter: &egui::Painter,
+    world: &World,
+    mode: MapMode,
+    selection: Option<u32>,
+    cx: f32,
+    cy: f32,
+    zoom: f32,
+    rect: Rect,
+) {
+    let w = world.grid.width as f32;
+    let painter = painter.with_clip_rect(rect);
+    // Draw the most important labels first and skip any that would overlap
+    // one already placed.
+    let priority = |k: FeatureKind| match k {
+        FeatureKind::Ocean => 0,
+        FeatureKind::Continent => 1,
+        FeatureKind::Sea => 2,
+        FeatureKind::Island => 3,
+        FeatureKind::Lake => 4,
+    };
+    let mut order: Vec<&worldgen::Feature> = world.features.iter().collect();
+    order.sort_by_key(|f| (selection != Some(f.id), priority(f.kind), std::cmp::Reverse(f.cells)));
+    let mut placed: Vec<Rect> = Vec::new();
+    for f in order {
+        let selected = selection == Some(f.id);
+        let extent = (f.cells as f32).sqrt() * zoom; // rough on-screen size
+        let room = f.anchor_room as f32 * zoom;
+        let visible = selected
+            || match f.kind {
+                FeatureKind::Ocean => extent > 120.0,
+                FeatureKind::Continent => extent > 80.0 && room > 10.0,
+                FeatureKind::Sea | FeatureKind::Island => extent > 90.0 && room > 12.0,
+                FeatureKind::Lake => extent > 110.0 && room > 14.0,
+            };
+        if !visible {
+            continue;
+        }
+        let size = match f.kind {
+            FeatureKind::Ocean => (extent * 0.045).clamp(12.0, 26.0),
+            FeatureKind::Continent => (extent * 0.06).clamp(12.0, 30.0),
+            _ => (extent * 0.07).clamp(10.0, 18.0),
+        };
+        let text = match f.kind {
+            FeatureKind::Ocean | FeatureKind::Continent => spaced_caps(&f.name),
+            _ => f.name.clone(),
+        };
+        let (fg, halo) = label_colors(mode, f.kind.is_water(), selected);
+        let font = FontId::proportional(size);
+
+        let base_x = rect.center().x + (f.anchor.0 as f32 + 0.5 - cx) * zoom;
+        let sy = rect.center().y + (f.anchor.1 as f32 + 0.5 - cy) * zoom;
+        let period = w * zoom;
+        // Draw every wrapped copy that lands on screen.
+        let k0 = ((rect.left() - base_x) / period).floor() as i32 - 1;
+        let k1 = ((rect.right() - base_x) / period).ceil() as i32 + 1;
+        for k in k0..=k1 {
+            let sx = base_x + k as f32 * period;
+            if sx < rect.left() - 400.0 || sx > rect.right() + 400.0 {
+                continue;
+            }
+            let pos = egui::pos2(sx, sy);
+            let galley = painter.layout_no_wrap(text.clone(), font.clone(), fg);
+            let r = Rect::from_center_size(pos, galley.size()).expand(3.0);
+            if !selected && placed.iter().any(|p| p.intersects(r)) {
+                continue;
+            }
+            placed.push(r);
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)] {
+                painter.text(pos + Vec2::new(dx, dy), Align2::CENTER_CENTER, &text, font.clone(), halo);
+            }
+            painter.text(pos, Align2::CENTER_CENTER, &text, font.clone(), fg);
+        }
+    }
+}
+
+fn label_colors(mode: MapMode, water: bool, selected: bool) -> (Color32, Color32) {
+    if selected {
+        return (Color32::from_rgb(255, 236, 140), Color32::from_black_alpha(220));
+    }
+    match (mode, water) {
+        (MapMode::Terrain, false) => (Color32::from_rgb(250, 246, 236), Color32::from_black_alpha(200)),
+        (MapMode::Terrain, true) => (Color32::from_rgb(190, 216, 245), Color32::from_rgba_unmultiplied(5, 15, 40, 200)),
+        (MapMode::Political, false) => (Color32::from_rgb(78, 62, 40), Color32::from_rgba_unmultiplied(237, 225, 195, 220)),
+        (MapMode::Political, true) => (Color32::from_rgb(38, 80, 130), Color32::from_rgba_unmultiplied(168, 200, 224, 220)),
+    }
+}
+
+/// "Vonpas Ocean" → "V O N P A S   O C E A N" (classic cartographic style).
+fn spaced_caps(s: &str) -> String {
+    s.split_whitespace()
+        .map(|word| word.to_uppercase().chars().map(String::from).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("   ")
+}

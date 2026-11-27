@@ -1,0 +1,15 @@
+[package]
+name = "game"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "god-simulator"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "x11", "wayland"] }
+bevy_egui = "0.43.1"
+directories = "6.0.0"
+worldgen = { path = "../worldgen" }
