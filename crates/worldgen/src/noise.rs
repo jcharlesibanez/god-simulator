@@ -3,11 +3,13 @@
 //! All terrain noise is sampled on the surface of the unit sphere, so the map
 //! has no seam at the east-west wrap and no pinching artefacts at the poles.
 
+// Rust: `crate::` paths start at this crate's root (lib.rs); each file is a module declared there with `pub mod`.
 use crate::rng::Rng;
 
 #[derive(Clone)]
 pub struct Perlin {
     // Permutation table, doubled to 512 entries so lookups like perm[i + 1] never need wrapping.
+    // Rust: fields without `pub` are private to this module. u8 = unsigned byte.
     perm: [u8; 512],
 }
 
@@ -15,13 +17,16 @@ impl Perlin {
     pub fn new(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         // Start with 0..=255 and shuffle it with the seed: this is what makes each noise field unique.
+        // Rust: `0..=255` includes 255. collect() turns an iterator into a collection; the annotation Vec<u8> tells it which kind.
         let mut p: Vec<u8> = (0..=255u8).collect();
         rng.shuffle(&mut p);
         // Copy the shuffled table twice in a row.
         let mut perm = [0u8; 512];
         for i in 0..512 {
+            // Rust: `&` on integers is bitwise AND (here, i mod 256). On values, `&x` instead means "borrow x".
             perm[i] = p[i & 255];
         }
+        // Rust: struct shorthand — `Perlin { perm }` means `Perlin { perm: perm }`.
         Perlin { perm }
     }
 
@@ -37,6 +42,7 @@ impl Perlin {
         // The low 4 bits pick the gradient.
         let h = hash & 15;
         // First component is x for half the gradients, y for the rest.
+        // Rust: `if` is an expression and produces a value, so it can be assigned. Both branches must have the same type.
         let u = if h < 8 { x } else { y };
         // Second component is y, x, or z depending on the hash (Ken Perlin's reference mapping).
         let v = if h < 4 {
@@ -74,6 +80,7 @@ impl Perlin {
         let u = Self::fade(x);
         let v = Self::fade(y);
         let w = Self::fade(z);
+        // Rust: a shared reference to avoid writing self.perm everywhere; no copy is made.
         let p = &self.perm;
         // Hash the eight cube corners by chaining permutation lookups (a/b = x side, second letter = y side).
         let a = p[xi] as usize + yi;
@@ -118,6 +125,7 @@ impl Perlin {
 #[derive(Clone)]
 pub struct Fbm {
     // One independently seeded Perlin field per octave.
+    // Rust: a struct owns its fields; when an Fbm is dropped, its Vec of Perlins is freed automatically (no garbage collector, no manual free).
     octaves: Vec<Perlin>,
     // Frequency of the first (coarsest) octave.
     pub frequency: f64,
@@ -132,6 +140,7 @@ impl Fbm {
         Fbm {
             // Seed each octave differently (7919 is prime) so they're uncorrelated.
             octaves: (0..octaves)
+                // Rust: iterator chain — map transforms each item lazily; nothing runs until collect() pulls the values through.
                 .map(|i| Perlin::new(seed.wrapping_add(i as u64 * 7919)))
                 .collect(),
             frequency,
@@ -147,6 +156,7 @@ impl Fbm {
         let mut amp = 1.0;
         let mut norm = 0.0;
         let mut f = self.frequency;
+        // Rust: .iter() yields references (&Perlin) to the items; .enumerate() pairs each with its index. The tuple is destructured right in the `for`.
         for (i, o) in self.octaves.iter().enumerate() {
             // Offset each octave so they don't share lattice points.
             let off = i as f64 * 17.31;

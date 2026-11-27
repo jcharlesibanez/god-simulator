@@ -3,6 +3,7 @@
 use crate::grid::Grid;
 use crate::noise::Fbm;
 use crate::rng::Rng;
+// Rust: rayon is a crate for data parallelism; its prelude adds .into_par_iter() and friends. The compiler guarantees the parallel code has no data races.
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ pub struct Plate {
 }
 
 // 3D dot product.
+// Rust: functions without `pub` are private to this file. Arrays of Copy types are passed by value (copied), which is cheap for 3 floats.
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -41,12 +43,14 @@ pub fn make_plates(seed: u64, n_plates: usize, n_continents: usize) -> Vec<Plate
     // Need at least two plates for any boundaries to exist, and 1..=n_plates continents.
     let n_plates = n_plates.max(2);
     let n_cont = n_continents.clamp(1, n_plates);
+    // Rust: build a Vec by mapping a closure over a range; `.map(|_| ...)` ignores the index.
     let mut plates: Vec<Plate> = (0..n_plates)
         .map(|_| {
             let center = rng.unit_vec3();
             // Random tangent direction: project a random vector onto the tangent plane.
             let r = rng.unit_vec3();
             // Subtract r's component along the centre direction, leaving only the sideways part.
+            // Rust: a `{ ... }` block is an expression; its last line is its value, so it can be used as an argument.
             let t = normalize(sub(r, {
                 let d = dot(r, center);
                 [center[0] * d, center[1] * d, center[2] * d]
@@ -63,6 +67,7 @@ pub fn make_plates(seed: u64, n_plates: usize, n_continents: usize) -> Vec<Plate
     // Pick a random subset of plates to be continental.
     let mut order: Vec<usize> = (0..n_plates).collect();
     rng.shuffle(&mut order);
+    // Rust: `&i` in the pattern copies the usize out of the &usize the iterator yields. take(n) stops after n items.
     for &i in order.iter().take(n_cont) {
         plates[i].continental = true;
     }
@@ -79,6 +84,7 @@ pub fn assign_plates(grid: &Grid, seed: u64, plates: &[Plate]) -> Vec<u16> {
         Fbm::new(seed ^ 0xC3, 4, 1.6),
     ];
     // Cells are independent, so do them in parallel.
+    // Rust: into_par_iter() (below) splits the range across CPU cores; the closure must be safe to run in parallel, which the compiler checks.
     (0..grid.len())
         .into_par_iter()
         .map(|i| {
@@ -91,6 +97,7 @@ pub fn assign_plates(grid: &Grid, seed: u64, plates: &[Plate]) -> Vec<u16> {
             ]);
             // Pick the plate whose centre is closest (highest dot product) plus its size bias.
             let mut best = 0;
+            // Rust: f64::MIN is an associated constant (the most negative finite f64).
             let mut best_score = f64::MIN;
             for (k, pl) in plates.iter().enumerate() {
                 let s = dot(q, pl.center) + pl.weight;
@@ -99,6 +106,7 @@ pub fn assign_plates(grid: &Grid, seed: u64, plates: &[Plate]) -> Vec<u16> {
                     best = k;
                 }
             }
+            // Rust: u16 = 16-bit unsigned. Plates are stored compactly this way, assuming fewer than 65,536 plates.
             best as u16
         })
         .collect()
@@ -112,6 +120,7 @@ fn boundary_uplift(grid: &Grid, plate_of: &[u16], plates: &[Plate]) -> Vec<f32> 
     let mut stress = vec![0f32; n];
     let mut is_boundary = vec![false; n];
     for i in 0..n {
+        // Rust: you must index with usize, so smaller integer types are converted with `as usize`.
         let pi = plate_of[i] as usize;
         // Sum and count of contributions from neighbours on other plates.
         let mut acc = 0.0;
@@ -128,6 +137,7 @@ fn boundary_uplift(grid: &Grid, plate_of: &[u16], plates: &[Plate]) -> Vec<f32> 
                 let conv = dot(rel, dir); // > 0: plates collide
                 let ci = plates[pi].continental;
                 let cj = plates[pj].continental;
+                // Rust: a match on a tuple of two bools handles all four cases at once; the compiler checks none are missing.
                 let u = if conv > 0.0 {
                     match (ci, cj) {
                         (true, true) => conv * 1.0,   // continental collision: high ranges
@@ -185,6 +195,7 @@ fn boundary_uplift(grid: &Grid, plate_of: &[u16], plates: &[Plate]) -> Vec<f32> 
             }
         });
     }
+    // Rust: max(0.0) on f32 is a method, since floats have no Ord trait (NaN can't be ordered).
     let mut uplift: Vec<f32> = (0..n)
         .map(|i| {
             // Cells out of reach get no uplift.
@@ -240,8 +251,10 @@ pub fn elevation(
     // Area-weighted percentile for sea level.
     // Sort cells from lowest to highest (ties broken by index for determinism).
     let mut order: Vec<usize> = (0..n).collect();
+    // Rust: sort_by takes a comparison closure returning Ordering. total_cmp orders floats totally (even NaN); .then() breaks ties.
     order.sort_by(|&a, &b| raw[a].total_cmp(&raw[b]).then(a.cmp(&b)));
     // Total planet area in cell-weight units, and the share that should be ocean.
+    // Rust: sum::<f64>() uses "turbofish" syntax (::<T>) to name the result type explicitly.
     let total: f64 = (0..grid.height).map(|y| grid.weight(y)).sum::<f64>() * grid.width as f64;
     let target = total * ocean_fraction.clamp(0.02, 0.98) as f64;
     // Walk up from the lowest cell until enough area is submerged; that height is sea level.
@@ -256,8 +269,10 @@ pub fn elevation(
     }
     // Lowest and highest raw values, for rescaling to metres.
     let lo = raw[order[0]];
+    // Rust: last() returns Option<&usize>; unwrap() extracts the value or panics if None. Fine here because the map is never empty. `*` dereferences.
     let hi = raw[*order.last().unwrap()];
 
+    // Rust: |&e| destructures the &f32 reference to get a plain f32.
     raw.iter()
         .map(|&e| {
             if e > sea {

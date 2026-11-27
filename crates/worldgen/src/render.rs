@@ -1,6 +1,7 @@
 //! Rasterises a world into RGBA pixels (one pixel per cell) for each map mode.
 //! Engine-independent so the game, tools and tests share it.
 
+// Rust: Biome and World are re-exported at the crate root, so `crate::{...}` can import them directly.
 use crate::{Biome, World};
 use rayon::prelude::*;
 
@@ -20,6 +21,7 @@ const POLITICAL_RIVER: [u8; 3] = [150, 186, 216];
 
 // Base colour (RGB) for each biome in the terrain view.
 pub fn biome_color(b: Biome) -> [f32; 3] {
+    // Rust: a match used as an expression that picks a value. Every Biome variant must appear or it won't compile.
     let c: [u8; 3] = match b {
         Biome::Ocean => [20, 60, 120],
         Biome::SeaIce => [222, 232, 240],
@@ -37,6 +39,7 @@ pub fn biome_color(b: Biome) -> [f32; 3] {
         Biome::TropicalRainforest => [30, 84, 36],
         Biome::Alpine => [128, 118, 108],
     };
+    // Rust: arrays also have .map(), used later e.g. `c.map(|v| v * s)`.
     [c[0] as f32, c[1] as f32, c[2] as f32]
 }
 
@@ -46,6 +49,7 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 /// Renders the whole map. Returns `width * height * 4` RGBA bytes.
+// Rust: `&mut out` below lends the buffer to render_rows to fill in; we get it back once the call returns.
 pub fn render(world: &World, mode: MapMode) -> Vec<u8> {
     let mut out = vec![0u8; world.grid.len() * 4];
     render_rows(world, mode, 0, world.grid.height, &mut out);
@@ -57,6 +61,7 @@ pub fn render_rows(world: &World, mode: MapMode, y0: usize, y1: usize, out: &mut
     let w = world.grid.width;
     // Clamp the end row, then render each row of the range in parallel.
     let y1 = y1.min(world.grid.height);
+    // Rust: slice to just the rows we need, then hand each row to a separate thread.
     out[y0 * w * 4..y1 * w * 4]
         .par_chunks_mut(w * 4)
         .enumerate()
@@ -77,6 +82,7 @@ pub fn render_rows(world: &World, mode: MapMode, y0: usize, y1: usize, out: &mut
 fn hillshade(world: &World, x: usize, y: usize) -> f32 {
     let g = &world.grid;
     // Elevation lookup that wraps x, clamps y, and treats the sea floor as flat.
+    // Rust: this closure captures `g` and `world` by shared reference, which is all reading needs.
     let e = |xx: isize, yy: isize| {
         let yy = yy.clamp(0, g.height as isize - 1) as usize;
         world.elevation[g.idx(g.wrap_x(xx), yy)].max(0.0)
@@ -86,6 +92,7 @@ fn hillshade(world: &World, x: usize, y: usize) -> f32 {
     let cell_m = 40_075_000.0 / g.width as f32;
     // Cells are narrower near the poles (floored to avoid huge slopes).
     let cos_lat = (g.weight(y) as f32).max(0.2);
+    // Rust: `//` comments can also go at the end of a line, as here.
     let k = 18.0; // vertical exaggeration
     // Slope in x and y by central differences.
     let dzdx = (e(xi + 1, yi) - e(xi - 1, yi)) / (2.0 * cell_m * cos_lat) * k;
@@ -103,6 +110,7 @@ fn hillshade(world: &World, x: usize, y: usize) -> f32 {
 fn terrain_px(world: &World, x: usize, y: usize) -> [u8; 3] {
     let i = world.grid.idx(x, y);
     let e = world.elevation[i];
+    // Rust: indexing a Vec<Biome> copies the Biome out, because Biome is Copy.
     let mut b = world.biome[i];
     let water = world.is_water(i);
     // Derived data can lag behind live brush edits.
@@ -120,6 +128,7 @@ fn terrain_px(world: &World, x: usize, y: usize) -> [u8; 3] {
         }
         Biome::SeaIce | Biome::Lake => biome_color(b),
         _ => {
+            // Rust: `mut` lets us replace c step by step; each lerp3 returns a new array.
             let mut c = biome_color(b);
             // Snow on high peaks.
             if e > 4200.0 || (b == Biome::Alpine && world.temperature[i] < -4.0) {
@@ -141,6 +150,7 @@ fn terrain_px(world: &World, x: usize, y: usize) -> [u8; 3] {
         }
     };
     // Shading can push values out of range; clamp to bytes.
+    // Rust: casting a float to u8 with `as` truncates, and would saturate out-of-range values anyway; clamp keeps the intent explicit.
     c.map(|v| v.clamp(0.0, 255.0) as u8)
 }
 

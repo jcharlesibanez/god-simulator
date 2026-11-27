@@ -5,16 +5,19 @@ use crate::noise::Fbm;
 use rayon::prelude::*;
 
 /// Mean annual temperature in °C.
+// Rust: `&[f32]` parameters accept a borrowed Vec<f32> too — &Vec<f32> converts automatically ("deref coercion").
 pub fn temperature(grid: &Grid, seed: u64, elevation: &[f32], offset: f32) -> Vec<f32> {
     // Low-frequency noise for regional warm and cool patches.
     let wobble = Fbm::new(seed ^ 0x7E, 4, 2.5);
     (0..grid.len())
         .into_par_iter()
         .map(|i| {
+            // Rust: `_` in a pattern ignores that part of the tuple.
             let (_, y) = grid.xy(i);
             // 0 at the equator, 1 at the poles.
             let lat = grid.lat_deg(y).abs() / 90.0;
             // ~29 °C at the equator falling to ~-23 °C at the poles; the 1.6 power keeps the tropics broad.
+            // Rust: float literals like 29.0 are f64 unless context says otherwise; powf is float exponentiation.
             let mut t = 29.0 - 52.0 * lat.powf(1.6);
             let e = elevation[i] as f64;
             if e > 0.0 {
@@ -27,6 +30,7 @@ pub fn temperature(grid: &Grid, seed: u64, elevation: &[f32], offset: f32) -> Ve
             // Add up to ±2.5 °C of regional variation.
             t += 2.5 * wobble.get(grid.unit(i));
             // Apply the player's global warming/cooling setting.
+            // Rust: the closure's last expression (no `;`) is what map produces for each cell.
             (t as f32) + offset
         })
         .collect()
@@ -36,6 +40,7 @@ pub fn temperature(grid: &Grid, seed: u64, elevation: &[f32], offset: f32) -> Ve
 /// (trade winds / polar easterlies), +1 = blowing east (westerlies).
 fn wind_dir(lat_deg: f64) -> isize {
     let a = lat_deg.abs();
+    // Rust: ranges are values too, with methods like contains().
     if (30.0..60.0).contains(&a) { 1 } else { -1 }
 }
 
@@ -43,6 +48,7 @@ fn wind_dir(lat_deg: f64) -> isize {
 fn latitude_factor(lat_deg: f64) -> f64 {
     let a = lat_deg.abs();
     // Gaussian bump centred at latitude c with width w.
+    // Rust: a closure with typed parameters, used as a little local helper function.
     let g = |c: f64, w: f64| (-((a - c) / w).powi(2)).exp();
     // Baseline, plus wet equator, minus dry ~27° desert belt, plus wet ~55°, minus dry poles; floor at 0.12.
     (0.65 + 0.9 * g(0.0, 11.0) - 0.5 * g(27.0, 8.0) + 0.35 * g(55.0, 12.0) - 0.25 * g(85.0, 12.0))
@@ -55,6 +61,7 @@ pub fn moisture(grid: &Grid, seed: u64, elevation: &[f32], temperature: &[f32]) 
     let mut precip = vec![0f32; grid.len()];
     // Each row is simulated independently (in parallel): an air mass blown around the latitude line.
     precip
+        // Rust: par_chunks_mut splits the Vec into non-overlapping mutable row slices processed in parallel. Each thread gets exclusive access to its own row, so this is safe.
         .par_chunks_mut(w)
         .enumerate()
         .for_each(|(y, row_out)| {
@@ -72,6 +79,7 @@ pub fn moisture(grid: &Grid, seed: u64, elevation: &[f32], temperature: &[f32]) 
                 let e = elevation[i] as f64;
                 let t = temperature[i] as f64;
                 // Precipitation dropped at this cell.
+                // Rust: a variable can be declared first and assigned once later; the compiler checks every branch assigns it before use.
                 let p;
                 if e <= 0.0 {
                     // Over water: warm air can hold more moisture; the air relaxes toward that capacity.
@@ -113,6 +121,7 @@ pub fn moisture(grid: &Grid, seed: u64, elevation: &[f32], temperature: &[f32]) 
     // Regional variation breaks up the straight edges left by wind bands and
     // box blurs.
     let wobble = Fbm::new(seed ^ 0x3A, 5, 3.0);
+    // Rust: par_iter_mut gives &mut f32 to each element in parallel; `*p /= ...` modifies through the reference.
     precip.par_iter_mut().enumerate().for_each(|(i, p)| {
         // Dividing by the blurred mask gives an average over land cells only.
         if mask[i] > 1e-4 {
@@ -127,6 +136,7 @@ pub fn moisture(grid: &Grid, seed: u64, elevation: &[f32], temperature: &[f32]) 
         .filter(|&i| elevation[i] > 0.0)
         .map(|i| precip[i])
         .collect();
+    // Rust: select_nth_unstable_by returns a tuple of three parts; we keep the middle one, a &mut f32 (v.max auto-dereferences it).
     let scale = if land.is_empty() {
         1.0
     } else {

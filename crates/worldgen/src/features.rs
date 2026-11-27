@@ -4,6 +4,7 @@ use crate::grid::Grid;
 use crate::names;
 use crate::rng::Rng;
 use serde::{Deserialize, Serialize};
+// Rust: braces import several names from one path at once.
 use std::collections::{HashMap, HashSet, VecDeque};
 
 // Sentinel for "cell belongs to no feature".
@@ -23,6 +24,7 @@ impl FeatureKind {
         matches!(self, FeatureKind::Ocean | FeatureKind::Sea | FeatureKind::Lake)
     }
 
+    // Rust: `self` by value is fine here because FeatureKind is Copy.
     pub fn label(self) -> &'static str {
         match self {
             FeatureKind::Ocean => "Ocean",
@@ -35,6 +37,7 @@ impl FeatureKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+// Rust: Feature holds a String, so it can't be Copy; copying it takes an explicit .clone().
 pub struct Feature {
     pub id: u32,
     pub kind: FeatureKind,
@@ -68,6 +71,7 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
 
     // --- Water ---
     // Find connected bodies of water.
+    // Rust: destructure the returned tuple straight into two variables.
     let (wlabels, wsizes) = grid.label_components(is_water);
     // True (area-weighted) size of each water body.
     let mut warea = vec![0f64; wsizes.len()];
@@ -77,9 +81,11 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
         }
     }
     // Distance from land through water, used to find open-ocean points.
+    // Rust: `!w` on a &bool works because operators auto-dereference references to Copy types.
     let land: Vec<bool> = is_water.iter().map(|w| !w).collect();
     let dist_to_land = grid.distance_from(&land, is_water);
 
+    // Rust: `&area` copies the f64 out of the reference the iterator yields.
     for (comp, &area) in warea.iter().enumerate() {
         let frac = area / total_w;
         // Bodies over 2% of the planet are oceans; smaller ones are seas or lakes.
@@ -92,6 +98,7 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
             let seeds = pick_basin_seeds(grid, &cells, &dist_to_land, k);
             // Reserve one feature id per basin.
             let first = kinds.len() as u32;
+            // Rust: iterate by reference just to count; `_` discards each item.
             for _ in &seeds {
                 kinds.push(FeatureKind::Ocean);
             }
@@ -105,6 +112,7 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
                 let f = feature_of[c];
                 grid.for_n4(c, |m| {
                     // Stay inside this water body and claim unclaimed cells.
+                    // Rust: this closure both reads `wlabels` and writes `feature_of` and `q`. The borrow checker allows it because nothing else touches them while it runs.
                     if wlabels[m] == comp as u32 && feature_of[m] == NO_FEATURE {
                         feature_of[m] = f;
                         q.push_back(m);
@@ -134,6 +142,7 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
     }
     // Land feature ids come after all the water ones.
     let land_base = kinds.len() as u32;
+    // Rust: `for &a in &vec` borrows the Vec and copies out each f64.
     for &a in &larea {
         // Over 1.2% of the planet is a continent, smaller is an island.
         kinds.push(if a / total_w >= 0.012 { FeatureKind::Continent } else { FeatureKind::Island });
@@ -149,6 +158,7 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
     let mut features = build_features(grid, &feature_of, &kinds);
     let mut rng = Rng::derive(seed, 0xFEA7);
     let mut used = HashSet::new();
+    // Rust: `&mut features` iterates with mutable references, so each feature can be changed in place.
     for f in &mut features {
         f.name = fresh_name(&mut rng, f.kind, &mut used);
     }
@@ -157,6 +167,7 @@ pub fn detect(grid: &Grid, seed: u64, is_water: &[bool]) -> FeatureMap {
 
 // Choose up to k well-separated open-ocean points to grow ocean basins from.
 fn pick_basin_seeds(grid: &Grid, cells: &[usize], dist: &[u32], k: usize) -> Vec<usize> {
+    // Rust: to_vec() copies a borrowed slice into a new owned Vec we're allowed to sort.
     let mut sorted: Vec<usize> = cells.to_vec();
     // Farthest-from-land first (ties by index for determinism).
     sorted.sort_by(|&a, &b| dist[b].cmp(&dist[a]).then(a.cmp(&b)));
@@ -170,6 +181,7 @@ fn pick_basin_seeds(grid: &Grid, cells: &[usize], dist: &[u32], k: usize) -> Vec
             }
             let p = grid.unit(c);
             // Accept the cell only if it's far enough (great-circle angle) from every seed so far.
+            // Rust: all() returns true if the closure is true for every item (and stops at the first false).
             let far = seeds.iter().all(|&s| {
                 let q = grid.unit(s);
                 let d = (p[0] * q[0] + p[1] * q[1] + p[2] * q[2]).clamp(-1.0, 1.0).acos();
@@ -200,6 +212,7 @@ fn build_features(grid: &Grid, feature_of: &[u32], kinds: &[FeatureKind]) -> Vec
         area[f] += grid.cell_area_km2(grid.xy(i).1);
     }
     // Distance from each feature's edge, for label placement.
+    // Rust: a closure can contain several statements and end with an expression (`e`), which is its result.
     let edge: Vec<bool> = (0..n)
         .map(|i| {
             let mut e = false;
@@ -223,6 +236,7 @@ fn build_features(grid: &Grid, feature_of: &[u32], kinds: &[FeatureKind]) -> Vec
         }
     }
     (0..kinds.len())
+        // Rust: the closure builds one Feature per id; String::new() is an empty owned string, filled in later.
         .map(|f| {
             let (x, y) = grid.xy(anchor[f].0);
             Feature {
@@ -243,6 +257,7 @@ fn build_features(grid: &Grid, feature_of: &[u32], kinds: &[FeatureKind]) -> Vec
 pub fn fresh_name(rng: &mut Rng, kind: FeatureKind, used: &mut HashSet<String>) -> String {
     for _ in 0..1000 {
         let b = names::base_name(rng);
+        // Rust: format! builds a new String; `{b}` inserts the variable b.
         let full = match kind {
             FeatureKind::Ocean => format!("{b} Ocean"),
             FeatureKind::Sea => format!("{b} Sea"),
@@ -251,16 +266,19 @@ pub fn fresh_name(rng: &mut Rng, kind: FeatureKind, used: &mut HashSet<String>) 
             FeatureKind::Continent | FeatureKind::Island => b,
         };
         // insert() returns false if the name was taken, so we retry.
+        // Rust: the set takes ownership of what we insert, so we insert a clone and keep the original to return.
         if used.insert(full.clone()) {
             return full;
         }
     }
+    // Rust: .into() converts the &str literal into the String return type (via the Into trait).
     "Nameless".into()
 }
 
 /// After a recompute, carry names over from the previous feature map: each new
 /// feature inherits the name of the old feature it overlaps most (water to
 /// water, land to land), each old name used at most once.
+// Rust: `new` is just a parameter name here — Rust has no `new` keyword.
 pub fn inherit_names(new: &mut FeatureMap, old_of: &[u32], old: &[Feature], seed: u64, salt: u64) {
     // Count shared cells for every (new feature, old feature) pair.
     let mut overlap: HashMap<(u32, u32), u32> = HashMap::new();
@@ -272,9 +290,11 @@ pub fn inherit_names(new: &mut FeatureMap, old_of: &[u32], old: &[Feature], seed
         }
         // Only match water with water and land with land.
         if new.features[nf as usize].kind.is_water() == old[of as usize].kind.is_water() {
+            // Rust: the entry API looks a key up once: or_default() inserts 0 if it's missing, and returns a &mut to the count, which `*` dereferences to increment.
             *overlap.entry((nf, of)).or_default() += 1;
         }
     }
+    // Rust: into_iter() consumes the HashMap (it can't be used afterwards), yielding owned (key, value) pairs.
     let mut pairs: Vec<((u32, u32), u32)> = overlap.into_iter().collect();
     // Greedy matching: biggest overlaps first.
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -288,6 +308,7 @@ pub fn inherit_names(new: &mut FeatureMap, old_of: &[u32], old: &[Feature], seed
         }
         new_done[nf as usize] = true;
         old_done[of as usize] = true;
+        // Rust: two borrows at once is fine here: `o` reads from `old`, and `f` mutably borrows a different collection, `new`.
         let o = &old[of as usize];
         let f = &mut new.features[nf as usize];
         f.name = o.name.clone();

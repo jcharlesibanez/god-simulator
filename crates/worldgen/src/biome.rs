@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+// Rust: Hash lets Biome be used as a HashMap/HashSet key. A field-less enum is just a small integer underneath, so Copy is cheap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Biome {
     Ocean,
@@ -62,6 +63,7 @@ impl Biome {
         }
     }
 
+    // Rust: matches!(value, pattern) is a macro returning true if the value fits the pattern; `|` means "or".
     pub fn is_water(self) -> bool {
         matches!(self, Biome::Ocean | Biome::SeaIce | Biome::Lake)
     }
@@ -71,6 +73,7 @@ impl Biome {
 pub fn classify(t: f32, m: f32, e: f32, lake: bool) -> Biome {
     // Lakes override everything else.
     if lake {
+        // Rust: `return` exits early; the final match at the bottom is returned implicitly.
         return Biome::Lake;
     }
     // Sea cells: frozen over if cold enough.
@@ -96,6 +99,7 @@ pub fn classify(t: f32, m: f32, e: f32, lake: bool) -> Biome {
     // Temperate: moisture bands from desert to rainforest.
     if t < 19.0 {
         return match m {
+            // Rust: `m if cond =>` is a match guard: the arm applies only when the condition holds. `_` catches everything else.
             m if m < 0.14 => Biome::Desert,
             m if m < 0.32 => Biome::TemperateGrassland,
             m if m < 0.45 => Biome::Shrubland,

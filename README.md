@@ -59,3 +59,20 @@ Layout:
    (no fixed tech tree), polities on the political map, and names/descriptions from a local
    LLM (Ollama)
 5. Time controls, history log, performance, polish
+
+## Learning Rust from this code
+
+Comments starting with `// Rust:` explain the language feature used on the next line.
+Each concept is explained in full the first time it shows up in a file. A good reading order,
+from simplest to most involved:
+
+1. `crates/worldgen/src/rng.rs`: structs, `impl`, methods, `mut`, integer types
+2. `crates/worldgen/src/grid.rs`: slices, `Vec`, closures, `Option`, `while let`, tests
+3. `crates/worldgen/src/noise.rs`: iterators, `collect`, ownership of fields
+4. `crates/worldgen/src/lib.rs`: modules, enums, `match`, traits, `?`, moves and clones
+5. `crates/worldgen/src/save.rs`: `Result`, error enums, `From`, `?` conversions
+6. `crates/worldgen/src/hydrology.rs`: implementing traits by hand (`Ord`), `BinaryHeap`
+7. `crates/worldgen/src/terrain.rs`, `climate.rs`: parallelism with rayon
+8. `crates/worldgen/src/features.rs`: `HashMap`/`HashSet`, the entry API, borrowing
+9. `crates/game/src/jobs.rs`: threads, `Arc`, `Mutex`, `Send`, `'static`
+10. `crates/game/src/main.rs`, `state.rs`, `map_view.rs`, `ui.rs`: Bevy systems, egui, field borrows

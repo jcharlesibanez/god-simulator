@@ -1,11 +1,14 @@
+// Rust: tests.rs is a child module of lib.rs, so `super::*` brings in everything from the library.
 use super::*;
 
 // Small worlds keep the tests fast.
 fn small(seed: u64) -> WorldParams {
+    // Rust: `..Default::default()` is struct update syntax: fill every field not listed from the defaults.
     WorldParams { seed, size: WorldSize::Small, ..Default::default() }
 }
 
 #[test]
+// Rust: #[test] functions run with `cargo test`; any panic, including a failed assert, fails that test.
 fn deterministic() {
     // Same seed twice must match exactly; a different seed must differ.
     let a = generate(&small(42));
@@ -17,6 +20,7 @@ fn deterministic() {
 
 #[test]
 fn sea_fraction_matches_target() {
+    // Rust: arrays can be iterated directly by value. The f32 suffix on the first literal sets the type for the rest.
     for (seed, frac) in [(1, 0.66f32), (2, 0.4), (3, 0.85)] {
         let w = generate(&WorldParams { ocean_fraction: frac, ..small(seed) });
         let g = w.grid;
@@ -30,6 +34,7 @@ fn sea_fraction_matches_target() {
             }
         }
         let got = sea / total;
+        // Rust: assert! takes an optional format string, printed on failure.
         assert!((got - frac as f64).abs() < 0.02, "seed {seed}: wanted {frac}, got {got}");
     }
 }
@@ -75,6 +80,7 @@ fn seam_is_continuous() {
     let g = w.grid;
     let (mut seam, mut interior) = (0.0f64, 0.0f64);
     for y in 0..g.height {
+        // Rust: closure parameter types can be inferred from use (x: usize here).
         let e = |x| w.elevation[g.idx(x, y)] as f64;
         // Compare the jump across the wrap seam with a jump in the middle of the map.
         seam += (e(0) - e(g.width - 1)).abs();
@@ -87,6 +93,7 @@ fn seam_is_continuous() {
 fn every_cell_has_one_feature_of_matching_type() {
     let w = generate(&small(5));
     for i in 0..w.grid.len() {
+        // Rust: expect() is unwrap() with a custom panic message.
         let f = w.feature_at(i).expect("cell without feature");
         assert_eq!(f.kind.is_water(), w.is_water(i));
     }
@@ -95,12 +102,14 @@ fn every_cell_has_one_feature_of_matching_type() {
     assert_eq!(total as usize, w.grid.len());
     assert!(w.features.iter().any(|f| f.kind == FeatureKind::Ocean));
     assert!(w.features.iter().any(|f| f.kind == FeatureKind::Continent));
+    // Rust: HashSet<_> lets the compiler infer the element type (&String). Collecting into a set drops duplicates.
     let names: std::collections::HashSet<_> = w.features.iter().map(|f| &f.name).collect();
     assert_eq!(names.len(), w.features.len(), "duplicate names");
 }
 
 #[test]
 fn names_survive_recompute_and_edits() {
+    // Rust: max_by_key and find (below) return Options; unwrap() asserts they found something.
     let mut w = generate(&small(9));
     let ocean = w.features.iter().find(|f| f.kind == FeatureKind::Ocean).unwrap().id;
     let cont = w.features.iter().filter(|f| f.kind == FeatureKind::Continent).max_by_key(|f| f.cells).unwrap();
@@ -116,6 +125,7 @@ fn names_survive_recompute_and_edits() {
         .filter(|&i| w.elevation[i] < -2000.0)
         .find(|&i| {
             let (x, y) = g.xy(i);
+            // Rust: a closure defined inside another closure, capturing x and y from it.
             let far = |a: (u32, u32)| {
                 g.dx(x as f32, a.0 as f32).abs() > 30.0 || (y as i64 - a.1 as i64).abs() > 30
             };
@@ -130,6 +140,7 @@ fn names_survive_recompute_and_edits() {
     w.recompute_derived();
 
     // Name of the feature now at a given anchor cell.
+    // Rust: taking `w` as a parameter, rather than capturing it, lets us call this after `w` has been modified.
     let at = |w: &World, a: (u32, u32)| w.feature_at(g.idx(a.0 as usize, a.1 as usize)).unwrap().name.clone();
     assert_eq!(at(&w, ocean_anchor), "Sea of Tranquility");
     assert_eq!(at(&w, cont_anchor), "Pangaea");
@@ -146,6 +157,7 @@ fn save_roundtrip() {
     assert_eq!(back.features[0].name, "Testing Ocean");
     assert!(back.features[0].custom_name);
     // Garbage input must be rejected, not crash.
+    // Rust: matches! with Err(...) checks we got that specific error variant.
     assert!(matches!(save::from_bytes(b"nope"), Err(save::SaveError::NotASave)));
 }
 

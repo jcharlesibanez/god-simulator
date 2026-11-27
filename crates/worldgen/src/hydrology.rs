@@ -1,6 +1,7 @@
 //! Depression filling, lakes, drainage and rivers.
 
 use crate::grid::Grid;
+// Rust: `std` is the standard library, always available.
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -24,10 +25,13 @@ pub struct Hydrology {
 
 // Priority-queue entry: (surface elevation, cell index).
 #[derive(PartialEq)]
+// Rust: #[derive(PartialEq)] (above) makes == work. BinaryHeap needs Ord (total ordering), which f32 lacks because of NaN, so we implement it by hand below.
 struct Entry(f32, u32);
 // f32 isn't Eq by default; our comparison is total (total_cmp), so this is safe.
+// Rust: `impl Trait for Type` implements an interface. Eq has no methods; it just promises == is a true equivalence.
 impl Eq for Entry {}
 impl PartialOrd for Entry {
+    // Rust: PartialOrd must agree with Ord, so it just forwards to cmp, wrapped in Some.
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -47,6 +51,7 @@ pub fn compute(grid: &Grid, elevation: &[f32], moisture: &[f32]) -> Hydrology {
     let mut downstream = vec![NO_CELL; n];
     // Cells already placed in (or popped from) the queue.
     let mut closed = vec![false; n];
+    // Rust: BinaryHeap is a max-heap priority queue; our reversed Ord turns it into a min-heap.
     let mut heap = BinaryHeap::new();
 
     // Seed with sea cells that touch land.
@@ -57,6 +62,7 @@ pub fn compute(grid: &Grid, elevation: &[f32], moisture: &[f32]) -> Hydrology {
             // All sea cells are closed so the flood never routes through them.
             closed[i] = true;
             // Only coastal sea cells need to be in the queue; open sea has no land to reach.
+            // Rust: the closure below mutates `coastal` through a captured &mut; `|=` is OR-assign.
             let mut coastal = false;
             grid.for_n8(i, |j| coastal |= elevation[j] > 0.0);
             if coastal {
@@ -66,6 +72,7 @@ pub fn compute(grid: &Grid, elevation: &[f32], moisture: &[f32]) -> Hydrology {
     }
     if !any_sea {
         // Waterworld's opposite: drain to the lowest point.
+        // Rust: min_by returns Option (None for an empty range); unwrap() is safe since the map has cells.
         let lowest = (0..n).min_by(|&a, &b| elevation[a].total_cmp(&elevation[b])).unwrap();
         closed[lowest] = true;
         heap.push(Entry(elevation[lowest], lowest as u32));
@@ -73,8 +80,10 @@ pub fn compute(grid: &Grid, elevation: &[f32], moisture: &[f32]) -> Hydrology {
 
     // Priority-flood (Barnes et al. 2014, epsilon variant). Pop order is a
     // valid topological order from outlets upstream.
+    // Rust: with_capacity reserves memory up front so pushes don't reallocate.
     let mut order = Vec::with_capacity(n);
     // Always expand from the lowest open cell, like water rising from the coast inland.
+    // Rust: patterns can destructure nested values: unwrap the Option and unpack the Entry fields in one step.
     while let Some(Entry(level, c)) = heap.pop() {
         let c = c as usize;
         // Record land cells in the order they're reached.
@@ -108,6 +117,7 @@ pub fn compute(grid: &Grid, elevation: &[f32], moisture: &[f32]) -> Hydrology {
     // Flow accumulation, from the headwaters down.
     let mut flow = vec![0f32; n];
     // Reverse flood order visits every cell before the cell it drains into.
+    // Rust: iterate backwards over references, copying each usize out with `&c`.
     for &c in order.iter().rev() {
         let y = grid.xy(c).1;
         // Each cell contributes its own rainfall, weighted by its true area.
@@ -119,6 +129,7 @@ pub fn compute(grid: &Grid, elevation: &[f32], moisture: &[f32]) -> Hydrology {
         }
     }
 
+    // Rust: build the result with field shorthand; the Vecs are moved into it (no copying).
     Hydrology { surface, downstream, flow, lake }
 }
 

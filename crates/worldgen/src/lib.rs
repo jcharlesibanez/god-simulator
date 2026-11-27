@@ -3,6 +3,7 @@
 //! Engine-independent and deterministic: the same [`WorldParams`] always
 //! produce the same [`World`].
 
+// Rust: `pub mod x;` declares a module whose code is in x.rs. lib.rs is the crate root; the game crate uses this one as a library.
 pub mod biome;
 pub mod climate;
 pub mod features;
@@ -16,6 +17,7 @@ pub mod save;
 pub mod terrain;
 
 // Re-export the types callers use most so they can write `worldgen::Biome` etc.
+// Rust: `pub use` re-exports a name, so other crates can write worldgen::Biome instead of worldgen::biome::Biome.
 pub use biome::Biome;
 pub use features::{Feature, FeatureKind, NO_FEATURE};
 pub use grid::Grid;
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 // Map resolution presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// Rust: an enum is a type that is exactly one of several variants. Unlike C enums, variants can also carry data (see Option/Result).
 pub enum WorldSize {
     Small,
     Medium,
@@ -36,6 +39,7 @@ impl WorldSize {
 
     // Grid (width, height) in cells; always 2:1 because the map spans 360° × 180°.
     pub fn dims(self) -> (usize, usize) {
+        // Rust: `match` compares against each pattern in turn. It must be exhaustive — the compiler errors if a variant isn't handled, so adding a variant later can't be forgotten.
         match self {
             WorldSize::Small => (512, 256),
             WorldSize::Medium => (1024, 512),
@@ -44,6 +48,7 @@ impl WorldSize {
     }
 
     // Human-readable name for menus.
+    // Rust: &'static str is a borrowed string that lives for the whole program (a literal baked into the binary). 'static is a lifetime: how long a reference stays valid.
     pub fn label(self) -> &'static str {
         match self {
             WorldSize::Small => "Small (512×256)",
@@ -68,6 +73,7 @@ pub struct WorldParams {
     pub temperature_offset: f32,
 }
 
+// Rust: implementing the Default trait (an interface) gives WorldParams::default(). A trait lists methods a type promises to provide.
 impl Default for WorldParams {
     fn default() -> Self {
         // Roughly Earth-like defaults.
@@ -84,6 +90,7 @@ impl Default for WorldParams {
 
 // A generated planet. Every Vec below has one entry per grid cell unless noted.
 #[derive(Clone, Serialize, Deserialize)]
+// Rust: String (used in Feature) is an owned, growable string; &str is a borrowed view of one.
 pub struct World {
     pub params: WorldParams,
     pub grid: Grid,
@@ -130,6 +137,7 @@ pub const STAGES: [&str; 6] = [
 ];
 
 // Generate a world without progress reporting.
+// Rust: `&mut |_, _| {}` is a closure that ignores both arguments and does nothing, passed as a mutable reference.
 pub fn generate(params: &WorldParams) -> World {
     generate_with_progress(params, &mut |_, _| {})
 }
@@ -137,6 +145,7 @@ pub fn generate(params: &WorldParams) -> World {
 /// `progress(stage_name, fraction_done)`.
 pub fn generate_with_progress(
     params: &WorldParams,
+    // Rust: `dyn FnMut` is a trait object — any closure, called through a pointer chosen at runtime. Unlike `impl FnMut`, one compiled function serves every closure type.
     progress: &mut dyn FnMut(&str, f32),
 ) -> World {
     let (w, h) = params.size.dims();
@@ -155,7 +164,9 @@ pub fn generate_with_progress(
     // Assemble the world with placeholder derived fields; derive() fills them in.
     let n = grid.len();
     let mut world = World {
+        // Rust: we only borrowed params, so to store it we need our own copy: .clone().
         params: params.clone(),
+        // Rust: field shorthand; each value is moved into the struct. Grid is Copy so it's copied, but `plates` (a Vec) is moved — using it after this line would be a compile error.
         grid,
         plates,
         plate_of,
@@ -174,6 +185,7 @@ pub fn generate_with_progress(
         recompute_count: 0,
     };
     // Steps 3–6: climate, rivers, biomes, features (fresh names, nothing to keep).
+    // Rust: `progress` is already a &mut, so it's passed along (reborrowed) as is.
     world.derive(progress, false);
     progress("Done", 1.0);
     world
@@ -195,15 +207,20 @@ impl World {
     // The named feature a cell belongs to, if any.
     pub fn feature_at(&self, i: usize) -> Option<&Feature> {
         // `?` returns None for an out-of-range cell; `get` returns None for NO_FEATURE.
+        // Rust: .get(i) returns Option<&T> instead of panicking when out of range. `?` returns None from this function early if the Option is None. `*` dereferences the &u32 to a u32.
         self.features.get(*self.feature_of.get(i)? as usize)
     }
 
+    // Rust: `impl Into<String>` accepts anything convertible to a String, so callers can pass "text" (a &str) or a String.
     pub fn rename(&mut self, feature: u32, name: impl Into<String>) {
+        // Rust: `if let` runs the block only if the pattern matches; get_mut gives a mutable reference to the element.
         if let Some(f) = self.features.get_mut(feature as usize) {
             let name = name.into();
+            // Rust: shadowing — a new `name` variable replaces the old one. trim() returns a &str borrowing from the String above.
             let name = name.trim();
             // Ignore blank names; otherwise store it and mark it as player-chosen so recomputes keep it.
             if !name.is_empty() {
+                // Rust: to_string() copies the borrowed &str into a new owned String the Feature can keep.
                 f.name = name.to_string();
                 f.custom_name = true;
             }
@@ -214,6 +231,7 @@ impl World {
     /// a smooth falloff. Derived data becomes stale until
     /// [`World::recompute_derived`] is called.
     pub fn apply_brush(&mut self, cx: f32, cy: f32, radius: f32, delta_m: f32) {
+        // Rust: Grid is Copy, so this copies it, letting us use g while self is being modified (borrowing self.grid would conflict).
         let g = self.grid;
         // Keep the radius at least half a cell so the brush always touches something.
         let r = radius.max(0.5);
@@ -235,6 +253,7 @@ impl World {
                 // Smooth falloff: full strength at the centre, zero at the rim.
                 let fall = (1.0 - d2) * (1.0 - d2);
                 let i = g.idx(g.wrap_x(xr), y as usize);
+                // Rust: a mutable reference to one element; `*e` reads or writes through it.
                 let e = &mut self.elevation[i];
                 // Apply the change, clamped to a plausible range.
                 *e = (*e + delta_m * fall).clamp(-9000.0, 9000.0);
@@ -281,6 +300,7 @@ impl World {
 
         // Biomes: classify every cell from its temperature, moisture and elevation.
         progress(STAGES[4], 0.75);
+        // Rust: map over indices with a closure, then collect() the results into a Vec<Biome>.
         self.biome = (0..g.len())
             .map(|i| {
                 biome::classify(
@@ -315,6 +335,7 @@ impl World {
         // FNV-1a offset basis.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         // Fold each byte in: xor, then multiply by the FNV prime.
+        // Rust: a closure that mutates the captured `h`, which is why `eat` must be declared `mut`.
         let mut eat = |b: &[u8]| {
             for &x in b {
                 h ^= x as u64;
@@ -322,6 +343,7 @@ impl World {
             }
         };
         // Hash the fields that capture the whole pipeline's output.
+        // Rust: `for v in &vec` iterates by reference (v: &f32) without consuming the Vec.
         for v in &self.elevation {
             eat(&v.to_le_bytes());
         }
@@ -355,4 +377,5 @@ impl World {
 }
 
 #[cfg(test)]
+// Rust: tests are in tests.rs, compiled only under `cargo test` because of #[cfg(test)].
 mod tests;
