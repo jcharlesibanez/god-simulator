@@ -1,12 +1,16 @@
 //! Game state shared by the UI and map view.
 
 use crate::jobs::Job;
+use life::Biosphere;
+use life::render::Overlay;
 // Rust: you can import one specific item instead of a whole prelude.
 use bevy::prelude::Resource;
 // Rust: `self` in an import list imports the module itself too, so both `egui::Foo` and `ColorImage` work.
 use bevy_egui::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
+use worldgen::labels::LabelPath;
 use worldgen::render::{self, MapMode};
+use worldgen::rivers::RiverPath;
 use worldgen::{World, WorldParams};
 
 // Rust: PartialEq lets us compare tools with ==, e.g. `game.tool == Tool::Raise`.
@@ -16,6 +20,27 @@ pub enum Tool {
     Select,
     Raise,
     Lower,
+    /// Strike down animals under the brush.
+    Smite,
+}
+
+/// Simulation speeds, in years per second of real time.
+pub const SPEEDS: [f64; 4] = [1.0, 5.0, 25.0, 100.0];
+
+/// The passage of time.
+pub struct SimClock {
+    pub paused: bool,
+    /// Index into SPEEDS.
+    pub speed: usize,
+    /// Fractional years owed to the simulation, carried between frames.
+    pub owed: f64,
+    /// Seconds of unpaused time, which drives the herd animations.
+    pub anim: f64,
+    /// Years actually simulated per second (lower than asked if the CPU can't keep up).
+    pub measured: f64,
+    // Years run since `measured` was last updated, and when that was.
+    pub(crate) window_years: u64,
+    pub(crate) window_start: f64,
 }
 
 pub struct View {
@@ -42,19 +67,125 @@ pub struct FilesDialog {
     pub confirm_overwrite: Option<String>,
 }
 
-/// GPU textures for each map mode, plus the CPU-side pixels used for partial
-/// updates while brushing.
+/// A texture plus progressively halved copies ("levels of detail"): the full
+/// copy is sharp up close, the smaller ones keep the zoomed-out map smooth
+/// instead of shimmering (this egui backend doesn't make mipmaps itself).
+pub struct Lod {
+    pub levels: Vec<TextureHandle>,
+    /// CPU copies of every level, kept for partial updates.
+    pub rgba: Vec<Vec<u8>>,
+    pub sizes: Vec<[usize; 2]>,
+    options: TextureOptions,
+}
+
+/// Number of levels: full size, half and quarter.
+const LOD_LEVELS: usize = 3;
+
+impl Lod {
+    /// Uploads `rgba` (`w` × `h`) and its halved copies, reusing `old`'s textures when the size matches.
+    // Rust: `old: Option<Lod>` takes ownership of the previous Lod (if any) so its textures can be recycled.
+    fn build(ctx: &egui::Context, name: &str, rgba: Vec<u8>, w: usize, h: usize, options: TextureOptions, old: Option<Lod>) -> Lod {
+        let mut rgba_levels = vec![rgba];
+        let mut sizes = vec![[w, h]];
+        for l in 1..LOD_LEVELS {
+            let [pw, ph] = sizes[l - 1];
+            // Rust: `rgba_levels[l - 1]` borrows the previous level just long enough to downsample it.
+            let next = render::downsample(&rgba_levels[l - 1], pw, ph);
+            rgba_levels.push(next);
+            sizes.push([pw / 2, ph / 2]);
+        }
+        Lod::from_levels(ctx, name, rgba_levels, sizes, options, old)
+    }
+
+    /// Uploads ready-made levels (each half the size of the one before).
+    fn from_levels(
+        ctx: &egui::Context,
+        name: &str,
+        rgba_levels: Vec<Vec<u8>>,
+        sizes: Vec<[usize; 2]>,
+        options: TextureOptions,
+        old: Option<Lod>,
+    ) -> Lod {
+        // Rust: `filter` keeps the old Lod only if its sizes match; `map` then pulls out its textures.
+        let mut textures = old.filter(|o| o.sizes == sizes).map(|o| o.levels).unwrap_or_default();
+        for (l, px) in rgba_levels.iter().enumerate() {
+            let img = ColorImage::from_rgba_unmultiplied(sizes[l], px);
+            match textures.get_mut(l) {
+                Some(t) => t.set(img, options),
+                None => textures.push(ctx.load_texture(format!("{name}-{l}"), img, options)),
+            }
+        }
+        Lod { levels: textures, rgba: rgba_levels, sizes, options }
+    }
+
+    /// After rows `p0..p1` of the full-size copy changed: refresh those rows on every level.
+    fn update_rows(&mut self, p0: usize, p1: usize) {
+        let mut range = (p0, p1.min(self.sizes[0][1]));
+        for l in 0..LOD_LEVELS {
+            let [w, h] = self.sizes[l];
+            if l > 0 {
+                // Rows of this level covering the changed rows of the level above (rounding outward).
+                range = (range.0 / 2, range.1.div_ceil(2).min(h));
+                let [pw, _] = self.sizes[l - 1];
+                // Rust: split_at_mut gives two non-overlapping mutable slices of the Vec of levels, so we can read level l-1 while writing level l.
+                let (above, here) = self.rgba.split_at_mut(l);
+                let (src, dst) = (&above[l - 1], &mut here[0]);
+                for y in range.0..range.1 {
+                    for x in 0..w {
+                        for ch in 0..4 {
+                            let px = |xx: usize, yy: usize| src[(yy * pw + xx) * 4 + ch] as u32;
+                            let sum = px(2 * x, 2 * y) + px(2 * x + 1, 2 * y) + px(2 * x, 2 * y + 1) + px(2 * x + 1, 2 * y + 1);
+                            dst[(y * w + x) * 4 + ch] = ((sum + 2) / 4) as u8;
+                        }
+                    }
+                }
+            }
+            if range.0 >= range.1 {
+                return;
+            }
+            let img = ColorImage::from_rgba_unmultiplied([w, range.1 - range.0], &self.rgba[l][range.0 * w * 4..range.1 * w * 4]);
+            self.levels[l].set_partial([0, range.0], img, self.options);
+        }
+    }
+
+    /// The level to draw when one full-size texel covers `texel_px` screen pixels:
+    /// the sharpest level that isn't squeezed more than 1.6 texels into a pixel.
+    pub fn pick(&self, texel_px: f32) -> egui::TextureId {
+        let mut per_px = 1.0 / texel_px.max(1e-6);
+        for l in 0..self.levels.len() {
+            if per_px <= 1.6 || l + 1 == self.levels.len() {
+                return self.levels[l].id();
+            }
+            per_px /= 2.0;
+        }
+        self.levels[0].id()
+    }
+}
+
+/// Everything drawn for the map: textures for each map mode and overlay, the
+/// water mask they share, and vector data (rivers, label curves).
 // Rust: derive(Default) works because every field type has its own default (empty maps and sets, None, 0).
 #[derive(Default)]
 pub struct Layers {
-    // Uploaded texture and CPU pixels per mode, and modes needing a full re-render.
+    // Textures per mode, and modes needing a full re-render.
     // Rust: HashMap<K, V> needs K: Hash + Eq, which is why MapMode derives Hash.
-    pub tex: HashMap<MapMode, TextureHandle>,
-    pub pixels: HashMap<MapMode, Vec<u8>>,
+    pub maps: HashMap<MapMode, Lod>,
     pub stale: HashSet<MapMode>,
+    /// Which map pixels are water (full detail), and the same at half size for the life overlay.
+    pub water: Vec<bool>,
+    pub water_half: Vec<bool>,
+    // Life overlay texture, its legend, the state it was drawn for, and when.
+    pub overlay: Option<Lod>,
+    pub overlay_legend: Option<life::render::Legend>,
+    pub overlay_key: Option<(Overlay, Option<u32>, u64, u64)>,
+    pub overlay_at: f64,
     // Selection highlight texture and the (feature, version) it was drawn for.
-    pub selection_tex: Option<TextureHandle>,
+    pub selection: Option<Lod>,
     pub selection_key: Option<(u32, u64)>,
+    /// Rivers as lines, and a label curve per feature, for the world version in `vectors_key`.
+    pub rivers: Vec<RiverPath>,
+    pub labels: Vec<Option<LabelPath>>,
+    pub vectors_key: Option<u64>,
     /// Bumped whenever the world's derived data changes wholesale.
     pub version: u64,
 }
@@ -68,48 +199,51 @@ pub const MAP_TEX: TextureOptions = TextureOptions {
     mipmap_mode: None,
 };
 
-// Selection overlay: crisp pixels when zoomed in.
-const OVERLAY_TEX: TextureOptions = TextureOptions {
-    magnification: egui::TextureFilter::Nearest,
-    minification: egui::TextureFilter::Linear,
-    wrap_mode: egui::TextureWrapMode::Repeat,
-    mipmap_mode: None,
-};
-
 impl Layers {
-    // Mark both map modes for full re-render and invalidate the selection overlay.
+    // Mark both map modes for full re-render and invalidate the overlays and vectors.
     pub fn invalidate_all(&mut self) {
         self.stale.insert(MapMode::Terrain);
         self.stale.insert(MapMode::Political);
         self.version += 1;
     }
 
-    /// Makes sure `mode`'s texture exists and is current; returns its id.
+    /// Makes sure `mode`'s textures exist and are current; returns the level
+    /// to draw when one map pixel covers `texel_px` screen pixels.
     // Rust: egui::TextureId is a small Copy handle, so we can return it while `self` keeps the TextureHandle that owns the texture.
-    pub fn texture(&mut self, ctx: &egui::Context, world: &World, mode: MapMode) -> egui::TextureId {
+    pub fn texture(&mut self, ctx: &egui::Context, world: &World, mode: MapMode, texel_px: f32) -> egui::TextureId {
         // Re-render if marked stale or never created.
-        if self.stale.remove(&mode) || !self.tex.contains_key(&mode) {
-            let px = render::render(world, mode);
-            let img = ColorImage::from_rgba_unmultiplied([world.grid.width, world.grid.height], &px);
-            // Rust: HashMap::get_mut returns Option<&mut V>; matching on it lets us update the texture in place or insert a new one.
-            match self.tex.get_mut(&mode) {
-                // Reuse the existing GPU texture if there is one, otherwise create it.
-                Some(t) => t.set(img, MAP_TEX),
-                None => {
-                    // Rust: {mode:?} formats with Debug, giving e.g. "map-Terrain".
-                    let name = format!("map-{mode:?}");
-                    self.tex.insert(mode, ctx.load_texture(name, img, MAP_TEX));
-                }
-            }
-            // Keep the pixels for cheap partial updates later.
-            self.pixels.insert(mode, px);
+        if self.stale.remove(&mode) || !self.maps.contains_key(&mode) {
+            let r = render::render(world, mode);
+            self.set_water(r.water, r.width, r.height);
+            // Rust: HashMap::remove hands back ownership of the old Lod (if any) so build() can reuse its textures.
+            let old = self.maps.remove(&mode);
+            // Rust: {mode:?} formats with Debug, giving e.g. "map-Terrain".
+            let lod = Lod::build(ctx, &format!("map-{mode:?}"), r.rgba, r.width, r.height, MAP_TEX, old);
+            self.maps.insert(mode, lod);
         }
         // Rust: indexing a HashMap with [&key] panics if the key is missing; it was just inserted above, so it's safe.
-        self.tex[&mode].id()
+        self.maps[&mode].pick(texel_px)
     }
 
-    /// Re-renders rows `y0..y1` of the active mode after a brush stroke; other
-    /// modes are re-rendered in full when next shown.
+    // Store the full-detail water mask and a half-size copy (a pixel there is water if its 2×2 block is mostly water).
+    fn set_water(&mut self, water: Vec<bool>, w: usize, h: usize) {
+        let (hw, hh) = (w / 2, h / 2);
+        self.water_half = (0..hw * hh)
+            .map(|k| {
+                let (x, y) = (k % hw, k / hw);
+                // Rust: summing bools as numbers (`as u8`) counts how many of the four are water.
+                let n = water[2 * y * w + 2 * x] as u8
+                    + water[2 * y * w + 2 * x + 1] as u8
+                    + water[(2 * y + 1) * w + 2 * x] as u8
+                    + water[(2 * y + 1) * w + 2 * x + 1] as u8;
+                n >= 2
+            })
+            .collect();
+        self.water = water;
+    }
+
+    /// Re-renders cell rows `y0..y1` of the active mode after a brush stroke;
+    /// other modes are re-rendered in full when next shown.
     pub fn update_rows(&mut self, world: &World, mode: MapMode, y0: usize, y1: usize) {
         // Rust: iterate over an array literal by value.
         for m in [MapMode::Terrain, MapMode::Political] {
@@ -122,49 +256,95 @@ impl Layers {
         if self.stale.contains(&mode) {
             return;
         }
-        // Rust: let-else with a tuple of Options: continue only if both are Some. Two &mut borrows of different fields of self at once is allowed.
-        let (Some(px), Some(tex)) = (self.pixels.get_mut(&mode), self.tex.get_mut(&mode)) else {
-            return;
-        };
-        let w = world.grid.width;
-        let y1 = y1.min(world.grid.height);
-        if y0 >= y1 {
+        let s = render::detail_scale(&world.grid);
+        let (p0, p1) = (y0 * s, (y1 * s).min(world.grid.height * s));
+        // Rust: let-else: continue only if this mode's textures exist.
+        let Some(lod) = self.maps.get_mut(&mode) else { return };
+        if p0 >= p1 || self.water.len() != lod.rgba[0].len() / 4 {
             return;
         }
-        // Re-render just the affected rows and upload only that strip to the GPU.
-        render::render_rows(world, mode, y0, y1, px);
-        let img = ColorImage::from_rgba_unmultiplied([w, y1 - y0], &px[y0 * w * 4..y1 * w * 4]);
-        tex.set_partial([0, y0], img, MAP_TEX);
+        // Re-render just the affected rows (and their water mask) and upload only that strip to the GPU.
+        render::render_rows(world, mode, p0, p1, &mut lod.rgba[0], &mut self.water);
+        lod.update_rows(p0, p1);
+    }
+
+    /// Rivers and label curves for the current world, recomputed when it changes.
+    pub fn vectors(&mut self, world: &World) {
+        if self.vectors_key != Some(self.version) {
+            self.rivers = worldgen::rivers::trace(world);
+            self.labels = worldgen::labels::label_paths(world);
+            self.vectors_key = Some(self.version);
+        }
+    }
+
+    /// The life overlay texture, rebuilt when what it shows has changed (at
+    /// most twice a second while the simulation runs). None when off.
+    // Rust: Option<&Biosphere> is "maybe a borrowed biosphere"; callers pass game.life.as_ref().
+    #[allow(clippy::too_many_arguments)]
+    pub fn life_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        world: &World,
+        life: Option<&Biosphere>,
+        overlay: Overlay,
+        species: Option<u32>,
+        now: f64,
+        texel_px: f32,
+    ) -> Option<egui::TextureId> {
+        // Rust: `?` on an Option returns None from this function if there's no biosphere.
+        let life = life?;
+        if overlay == Overlay::Off || self.water_half.is_empty() {
+            return None;
+        }
+        let key = (overlay, species, life.changes, self.version);
+        // Rust: pattern matching on a reference to an Option of a tuple; `..` ignores the remaining tuple fields.
+        let same_view = matches!(self.overlay_key, Some((o, s, ..)) if o == overlay && s == species);
+        // Redraw if the view changed, or the data changed and half a second has passed.
+        let due = !same_view || (self.overlay_key != Some(key) && now - self.overlay_at > 0.5);
+        if due || self.overlay.is_none() {
+            // The overlay is drawn at half the map's detail (it's soft and translucent anyway).
+            let s = render::detail_scale(&world.grid);
+            let (w, h) = (world.grid.width * s / 2, world.grid.height * s / 2);
+            let (px, legend) = life::render::render(world, life, overlay, species, &self.water_half, w, h);
+            // Rust: take() moves the old Lod out of the Option (leaving None) so build() can reuse it.
+            self.overlay = Some(Lod::build(ctx, "life-overlay", px, w, h, MAP_TEX, self.overlay.take()));
+            self.overlay_legend = legend;
+            self.overlay_key = Some(key);
+            self.overlay_at = now;
+        }
+        // The overlay's full-size level has half the map's texels, so each covers twice the screen pixels.
+        self.overlay.as_ref().map(|t| t.pick(texel_px * 2.0))
     }
 
     /// Highlight overlay for the selected feature.
-    pub fn selection(&mut self, ctx: &egui::Context, world: &World, sel: u32) -> egui::TextureId {
+    pub fn selection(&mut self, ctx: &egui::Context, world: &World, sel: u32, texel_px: f32) -> Option<egui::TextureId> {
         // Rust: tuples compare with == element by element, which makes them handy as cache keys.
         let key = (sel, self.version);
+        let s = render::detail_scale(&world.grid);
+        let (w, h) = (world.grid.width * s, world.grid.height * s);
+        if self.water.len() != w * h {
+            return None;
+        }
         // Rebuild only when the selection or the world changed.
-        if self.selection_key != Some(key) || self.selection_tex.is_none() {
-            // Start fully transparent.
-            let mut px = vec![0u8; world.grid.len() * 4];
-            let g = world.grid;
-            for i in 0..g.len() {
-                if world.feature_of[i] == sel {
-                    // Brighter outline on the feature's edge, soft fill inside.
-                    let mut edge = false;
-                    g.for_n4(i, |j| edge |= world.feature_of[j] != sel);
-                    let c = if edge { [255, 214, 64, 255] } else { [255, 226, 110, 70] };
-                    px[i * 4..i * 4 + 4].copy_from_slice(&c);
+        if self.selection_key != Some(key) || self.selection.is_none() {
+            // Each level gets its own outline (averaging a thin outline down would fade it away).
+            let mut mask = render::feature_mask(world, sel, &self.water);
+            let (mut lw, mut lh) = (w, h);
+            let mut levels = Vec::new();
+            let mut sizes = Vec::new();
+            for l in 0..LOD_LEVELS {
+                if l > 0 {
+                    mask = render::downsample_mask(&mask, lw, lh);
+                    (lw, lh) = (lw / 2, lh / 2);
                 }
+                // The full-size level gets a one-pixel outline; smaller ones two, so it stays visible zoomed out.
+                levels.push(render::highlight(&mask, lw, lh, if l == 0 { 1 } else { 2 }));
+                sizes.push([lw, lh]);
             }
-            let img = ColorImage::from_rgba_unmultiplied([g.width, g.height], &px);
-            match &mut self.selection_tex {
-                Some(t) => t.set(img, OVERLAY_TEX),
-                // Rust: `match &mut self.selection_tex` (above) matches through a mutable reference, so Some(t) binds t as &mut TextureHandle.
-                None => self.selection_tex = Some(ctx.load_texture("selection", img, OVERLAY_TEX)),
-            }
+            self.selection = Some(Lod::from_levels(ctx, "selection", levels, sizes, MAP_TEX, self.selection.take()));
             self.selection_key = Some(key);
         }
-        // Rust: as_ref() borrows the inside of the Option, so unwrap() doesn't move the texture out.
-        self.selection_tex.as_ref().unwrap().id()
+        self.selection.as_ref().map(|t| t.pick(texel_px))
     }
 }
 
@@ -172,6 +352,24 @@ impl Layers {
 // All game state, stored as a Bevy resource.
 pub struct Game {
     pub world: Option<World>,
+    /// Life on the world (None while it is being generated).
+    pub life: Option<Biosphere>,
+    /// Life being generated in the background for a new or older world.
+    pub life_job: Option<Job<Biosphere>>,
+    pub sim: SimClock,
+    pub overlay: Overlay,
+    /// The selected species (shown in the side panel instead of a feature).
+    pub species_sel: Option<u32>,
+    pub species_rename: String,
+    /// Species awaiting "really exterminate?" confirmation.
+    pub confirm_exterminate: Option<u32>,
+    /// Smite only the selected species rather than everything.
+    pub smite_selected_only: bool,
+    pub bestiary_open: bool,
+    pub bestiary_filter: String,
+    pub bestiary_extinct: bool,
+    /// Where herds were drawn last frame (screen position, radius, species), for clicks and hovering.
+    pub herd_hits: Vec<(egui::Pos2, f32, u32)>,
     pub mode: MapMode,
     pub view: View,
     pub layers: Layers,
@@ -219,6 +417,26 @@ impl Default for Game {
         let params = WorldParams { seed: random_seed(), ..Default::default() };
         Game {
             world: None,
+            life: None,
+            life_job: None,
+            sim: SimClock {
+                paused: false,
+                speed: 1,
+                owed: 0.0,
+                anim: 0.0,
+                measured: 0.0,
+                window_years: 0,
+                window_start: 0.0,
+            },
+            overlay: Overlay::Off,
+            species_sel: None,
+            species_rename: String::new(),
+            confirm_exterminate: None,
+            smite_selected_only: false,
+            bestiary_open: false,
+            bestiary_filter: String::new(),
+            bestiary_extinct: false,
+            herd_hits: Vec::new(),
             mode: MapMode::Terrain,
             view: View { cx: 0.0, cy: 0.0, zoom: 1.0, needs_fit: true },
             layers: Layers::default(),
@@ -257,10 +475,28 @@ impl Game {
         }));
     }
 
-    // Install a new world and reset everything tied to the old one.
-    pub fn set_world(&mut self, world: World) {
+    // Install a new world and reset everything tied to the old one. Without
+    // `life` (a new world, or a Milestone 1 save), life is generated in the background.
+    pub fn set_world(&mut self, world: World, life: Option<Biosphere>) {
         self.files.save_name = default_save_name(&world);
+        match life {
+            Some(mut b) => {
+                // Saves don't store the regional environment; rebuild it from the world.
+                b.refresh_env(&world);
+                self.life = Some(b);
+                self.life_job = None;
+            }
+            None => {
+                self.life = None;
+                // Rust: clone the world so the background thread owns its own copy (`move` hands it over).
+                let w = world.clone();
+                self.life_job = Some(Job::spawn(move |progress| Biosphere::generate(&w, progress)));
+            }
+        }
         self.world = Some(world);
+        self.species_sel = None;
+        self.confirm_exterminate = None;
+        self.sim.owed = 0.0;
         self.selection = None;
         self.derived_dirty = false;
         self.recompute_job = None;
@@ -274,9 +510,29 @@ impl Game {
         self.toast = Some((msg.into(), now));
     }
 
+    // Select a species (clearing any feature selection) and preload its name for renaming.
+    pub fn select_species(&mut self, id: Option<u32>) {
+        self.species_sel = id;
+        self.confirm_exterminate = None;
+        if id.is_some() {
+            self.selection = None;
+        }
+        if let (Some(id), Some(b)) = (id, &self.life) {
+            self.species_rename = b.species[id as usize].name.clone();
+        }
+    }
+
+    /// True while something is still being computed that a save would miss.
+    pub fn busy(&self) -> bool {
+        self.recompute_job.is_some() || self.derived_dirty || self.life_job.is_some()
+    }
+
     // Select a feature and preload its name into the rename box.
     pub fn select(&mut self, id: Option<u32>) {
         self.selection = id;
+        if id.is_some() {
+            self.species_sel = None;
+        }
         // Rust: matching a tuple of Options checks both at once; `&self.world` borrows rather than moves.
         if let (Some(id), Some(w)) = (id, &self.world) {
             self.rename_buf = w.features[id as usize].name.clone();

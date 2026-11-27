@@ -1,5 +1,5 @@
-//! God Simulator — Milestone 1: world generation, terrain & political map
-//! modes, renaming, terrain editing, save/load.
+//! God Simulator — Milestone 2: a generated world (terrain & political map
+//! modes, renaming, terrain editing, save/load) with evolving animal life.
 //!
 //! Bevy hosts the window, input and frame loop (and will host the life/civ
 //! simulation in later phases); the map itself is drawn through egui as a
@@ -7,6 +7,8 @@
 
 // Game modules: background jobs, the map widget, save slots, game state, and UI panels.
 // Rust: this is a binary crate (an executable), so its root is main.rs. `mod x;` (no pub) declares private modules from x.rs.
+mod fonts;
+mod herds;
 mod jobs;
 mod map_view;
 mod saves;
@@ -33,6 +35,16 @@ struct DevAutomation {
     screenshot: Option<String>,
     ready_since: Option<f64>,
     shot_at: Option<f64>,
+    /// `--years N`: run the simulation at full speed until year N before the screenshot.
+    years: Option<u64>,
+    /// `--closeup`: zoom into the most species-rich region so herds show.
+    closeup: bool,
+    /// `--pick-species`: select the most widespread species (shows its panel and range).
+    pick_species: bool,
+    /// `--zoom Z`: screen points per cell for --closeup (default: a region ~150 px across).
+    zoom: Option<f32>,
+    /// Whether the closeup / species pick has been done.
+    staged: bool,
 }
 
 fn main() {
@@ -53,7 +65,8 @@ fn main() {
         .add_systems(Startup, setup)
         // Every frame: collect finished background work and run any dev automation; draw UI in egui's pass.
         // Rust: Bevy "systems" are plain functions. Bevy reads their parameter types (ResMut<Game>, Res<Time>, ...) to decide what data to pass in.
-        .add_systems(Update, (poll_jobs, dev_automation))
+        // Rust: a tuple of systems; `.chain()` makes them run in this order each frame.
+        .add_systems(Update, (poll_jobs, run_sim, dev_automation).chain())
         .add_systems(EguiPrimaryContextPass, ui_system)
         .run();
 }
@@ -71,6 +84,10 @@ fn setup(mut commands: Commands, mut game: ResMut<Game>) {
             .iter()
             .position(|a| a == "--screenshot")
             .and_then(|i| args.get(i + 1).cloned()),
+        years: args.iter().position(|a| a == "--years").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()),
+        closeup: args.iter().any(|a| a == "--closeup"),
+        pick_species: args.iter().any(|a| a == "--pick-species"),
+        zoom: args.iter().position(|a| a == "--zoom").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()),
         ..default()
     });
     // Command line: --seed <n>, --size small|medium|large, --political, --load <file>
@@ -91,12 +108,25 @@ fn setup(mut commands: Commands, mut game: ResMut<Game>) {
     if args.iter().any(|a| a == "--political") {
         game.mode = worldgen::render::MapMode::Political;
     }
+    // --bestiary opens the species list once life exists.
+    game.bestiary_open = args.iter().any(|a| a == "--bestiary");
+    // --overlay vegetation|biodiversity|range
+    if let Some(o) = arg("--overlay") {
+        use life::render::Overlay;
+        game.overlay = match o.as_str() {
+            "vegetation" => Overlay::Vegetation,
+            "biodiversity" => Overlay::Biodiversity,
+            "range" => Overlay::Range,
+            _ => Overlay::Off,
+        };
+    }
     // Loading a save skips generation; on failure, log it and fall back to a new world.
     if let Some(path) = arg("--load") {
         // Rust: match on a Result: Ok(w) binds the world, Err(e) binds the error.
-        match worldgen::save::load_file(std::path::Path::new(path)) {
-            Ok(w) => {
-                game.set_world(w);
+        match life::save::load_file(std::path::Path::new(path)) {
+            // Rust: a struct pattern pulls both fields out of the Planet at once.
+            Ok(life::save::Planet { world, life }) => {
+                game.set_world(world, life);
                 return;
             }
             // Rust: error! is Bevy's logging macro, re-exported from the `tracing` crate.
@@ -117,8 +147,18 @@ fn poll_jobs(mut game: ResMut<Game>, time: Res<Time>) {
         game.gen_job = None;
         game.new_world.seed_text = world.params.seed.to_string();
         game.new_world.params = world.params.clone();
-        game.set_world(world);
+        game.set_world(world, None);
         game.toast("A new world is born", now);
+    }
+    // Life finished generating: install it, adapted to the world as it is now
+    // (the player may have sculpted terrain while it was being generated).
+    if let Some(mut b) = game.life_job.as_ref().and_then(Job::poll) {
+        game.life_job = None;
+        if let Some(w) = &game.world {
+            b.refresh_env(w);
+        }
+        game.life = Some(b);
+        game.toast("Life has taken hold", now);
     }
 
     // Recompute climate/rivers/features after terrain edits, in the background.
@@ -139,6 +179,10 @@ fn poll_jobs(mut game: ResMut<Game>, time: Res<Time>) {
                     .map(|f| f.name.clone());
                 game.selection = sel_name
                     .and_then(|n| fresh.features.iter().find(|f| f.name == n).map(|f| f.id));
+                // Life adapts to the new terrain and climate.
+                if let Some(b) = game.life.as_mut() {
+                    b.refresh_env(&fresh);
+                }
                 // Swap in the recomputed world and redraw the map textures.
                 game.world = Some(fresh);
                 game.layers.invalidate_all();
@@ -167,10 +211,51 @@ fn poll_jobs(mut game: ResMut<Game>, time: Res<Time>) {
     }
 }
 
+/// Advances life by however many years the clock owes, within a time budget
+/// per frame so the window stays responsive.
+fn run_sim(mut game: ResMut<Game>, time: Res<Time>) {
+    let game = &mut *game;
+    let now = time.elapsed_secs_f64();
+    let dt = time.delta_secs_f64();
+    // Rust: let-else: stop here unless there's a biosphere, borrowed mutably out of `game`.
+    let Some(life) = game.life.as_mut() else { return };
+    let sim = &mut game.sim;
+    if sim.paused {
+        sim.measured = 0.0;
+        return;
+    }
+    sim.anim += dt;
+    // Owe the simulation years in proportion to real time (capped, so a stalled frame doesn't trigger a burst).
+    sim.owed += state::SPEEDS[sim.speed] * dt.min(0.25);
+    let start = std::time::Instant::now();
+    // Rust: `while cond { ... }` loops while the condition holds; here: years owed and under 12 ms spent this frame.
+    while sim.owed >= 1.0 && start.elapsed().as_secs_f64() < 0.012 {
+        life.tick();
+        sim.owed -= 1.0;
+        sim.window_years += 1;
+    }
+    // If we fell behind, forget the backlog rather than trying to catch up later.
+    sim.owed = sim.owed.min(1.0);
+    // Measure the real speed over one-second windows.
+    if now - sim.window_start >= 1.0 {
+        sim.measured = sim.window_years as f64 / (now - sim.window_start);
+        sim.window_years = 0;
+        sim.window_start = now;
+    }
+}
+
 // Rust: a Bevy system can return Result; `?` below returns early if the egui context isn't ready.
-fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>) -> Result {
+// Rust: Local<bool> is per-system state Bevy keeps between calls (starts false); used here to install fonts once.
+fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>, mut fonts_ready: Local<bool>) -> Result {
     // egui context for this frame, plus the clock.
     let ctx = contexts.ctx_mut()?.clone();
+    // egui switches to new fonts at the start of the next frame, so install them and skip drawing this one.
+    if !*fonts_ready {
+        fonts::install(&ctx);
+        *fonts_ready = true;
+        ctx.request_repaint();
+        return Ok(());
+    }
     let now = time.elapsed_secs_f64();
     let dt = time.delta_secs();
     // Rust: `&mut *game` reborrows the Game inside ResMut as a plain &mut Game. That lets helpers take &mut Game and lets the compiler see disjoint field borrows.
@@ -198,6 +283,7 @@ fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>
 
     // Floating windows and overlays.
     ui::atlas_window(&ctx, game);
+    ui::bestiary_window(&ctx, game);
     ui::new_world_dialog(&ctx, game);
     ui::files_dialog(&ctx, game, now);
     ui::help_window(&ctx, game);
@@ -205,7 +291,9 @@ fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>
     ui::toast(&ctx, game, now);
 
     // egui only repaints on input; keep repainting while background work or brushing is under way.
-    if game.recompute_job.is_some() || game.brushing {
+    // Running time animates herds and moves the year counter.
+    let sim_running = game.life.is_some() && !game.sim.paused;
+    if game.recompute_job.is_some() || game.brushing || game.life_job.is_some() || sim_running {
         ctx.request_repaint();
     }
     // Rust: () is the "unit" type, meaning no value; Ok(()) means success with nothing to return.
@@ -221,11 +309,47 @@ fn dev_automation(
     mut exit: MessageWriter<AppExit>,
 ) {
     let now = time.elapsed_secs_f64();
-    // "Idle" = a world is loaded and nothing is computing.
+    // With --years, run flat out until that year (the screenshot waits for it).
+    if let (Some(target), Some(b)) = (dev.years, game.life.as_mut()) {
+        let t = std::time::Instant::now();
+        while b.year < target && t.elapsed().as_secs_f64() < 0.1 {
+            b.tick();
+        }
+    }
+    let years_done = match (dev.years, &game.life) {
+        (Some(target), Some(b)) => b.year >= target,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    // "Idle" = a world and its life are loaded and nothing is computing.
     let idle = game.world.is_some()
+        && game.life.is_some()
+        && years_done
         && game.gen_job.is_none()
+        && game.life_job.is_none()
         && game.recompute_job.is_none()
         && !game.derived_dirty;
+    // Once idle: optionally select the most widespread species and/or zoom in on the richest region.
+    if idle && (dev.closeup || dev.pick_species) && !dev.staged {
+        dev.staged = true;
+        dev.ready_since = None;
+        // Read what we need from the biosphere first, then change `game` (two borrows can't overlap).
+        // Rust: unwrap() is fine: `idle` guarantees the biosphere exists.
+        let b = game.life.as_ref().unwrap();
+        let widest = b.living().max_by_key(|s| s.range).map(|s| s.id);
+        let rich = b.richness();
+        let c = b.env.cell as u32;
+        // Rust: max_by on (index, value) pairs with total_cmp, since floats have no plain max.
+        let richest = rich.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).map(|(r, _)| life::env::rxy(r));
+        if dev.pick_species {
+            game.select_species(widest);
+        }
+        if let (true, Some((rx, ry))) = (dev.closeup, richest) {
+            game.center_on = Some((rx as u32 * c + c / 2, ry as u32 * c + c / 2));
+            // Zoom so a region is ~150 px across, unless --zoom says otherwise.
+            game.view.zoom = dev.zoom.unwrap_or(150.0 / c as f32);
+        }
+    }
     // Demo: run once, as soon as the first world is ready.
     if dev.demo && !dev.demo_done && idle {
         dev.demo_done = true;

@@ -2973,6 +2973,7 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "directories",
+ "life",
  "worldgen",
 ]
 
@@ -3693,6 +3694,17 @@ checksum = "3c8469b4a23b962c1396b9b451dda50ef5b283e8dd309d69033475fa9b334324"
 dependencies = [
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "life"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "rmp-serde",
+ "serde",
+ "worldgen",
+ "zstd",
 ]
 
 [[package]]

@@ -2,8 +2,11 @@
 
 use crate::saves;
 // Rust: `crate::state` is a sibling module in this binary crate; this imports a type, an enum and a function from it.
-use crate::state::{Game, Tool, random_seed};
+use crate::herds;
+use crate::state::{Game, SPEEDS, Tool, random_seed};
 use bevy_egui::egui::{self, Color32, RichText};
+use life::render::Overlay;
+use life::{Diet, Species};
 use worldgen::render::MapMode;
 use worldgen::{FeatureKind, WorldSize};
 
@@ -12,7 +15,7 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
     // Rust: egui passes a child `ui` into each closure; the inner parameter shadows the outer one, so the same name refers to the nested area.
     egui::Panel::top("top_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("God Simulator").strong());
+            ui.label(RichText::new("God Simulator").font(crate::fonts::font(crate::fonts::ROMAN, 14.0)));
             ui.separator();
             // Rust: immediate mode in practice: button() draws the button and returns a Response, and .clicked() says whether it was clicked this frame.
             if ui.button("New world…").clicked() {
@@ -26,32 +29,56 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
             if ui.add_enabled(has_world, egui::Button::new("Atlas")).clicked() {
                 game.atlas_open = !game.atlas_open;
             }
+            if ui.add_enabled(game.life.is_some(), egui::Button::new("Bestiary (B)")).clicked() {
+                game.bestiary_open = !game.bestiary_open;
+            }
             ui.separator();
 
             ui.label("Map:");
             // Rust: passing `&mut game.mode` lets the widget write the new value directly into our state when clicked.
             ui.selectable_value(&mut game.mode, MapMode::Terrain, "🌍 Terrain (1)");
             ui.selectable_value(&mut game.mode, MapMode::Political, "🗺 Political (2)");
+            // Life overlay picker, drawn on top of either map mode.
+            egui::ComboBox::from_id_salt("overlay")
+                .selected_text(format!("{} (L)", game.overlay.label()))
+                .show_ui(ui, |ui| {
+                    for o in Overlay::ALL {
+                        ui.selectable_value(&mut game.overlay, o, o.label());
+                    }
+                });
             ui.separator();
 
             ui.label("Tool:");
             ui.selectable_value(&mut game.tool, Tool::Select, "Select (Q)");
             ui.selectable_value(&mut game.tool, Tool::Raise, "Raise land (E)");
             ui.selectable_value(&mut game.tool, Tool::Lower, "Lower land (R)");
+            ui.selectable_value(&mut game.tool, Tool::Smite, "⚡ Smite (T)")
+                .on_hover_text("Strike down animals under the brush");
             // Brush settings only appear for the brush tools; strength uses a log slider for its wide range.
             if game.tool != Tool::Select {
                 ui.add(egui::Slider::new(&mut game.brush_radius, 1.0..=40.0).text("radius"));
+            }
+            if matches!(game.tool, Tool::Raise | Tool::Lower) {
                 ui.add(
                     egui::Slider::new(&mut game.brush_strength, 100.0..=6000.0)
                         .logarithmic(true)
                         .text("m/s"),
                 );
             }
+            if game.tool == Tool::Smite {
+                // Rust: add_enabled greys the checkbox out when no species is selected.
+                ui.add_enabled(
+                    game.species_sel.is_some(),
+                    egui::Checkbox::new(&mut game.smite_selected_only, "only the selected species"),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Help button pinned to the right edge.
+                // Help button pinned to the right edge; time controls next to it (right-to-left order).
                 if ui.button("?").on_hover_text("Controls").clicked() {
                     game.help_open = !game.help_open;
                 }
+                ui.separator();
+                time_controls(ui, game);
             });
         });
     });
@@ -98,6 +125,21 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
                 if w.is_river(i) {
                     ui.label("· river");
                 }
+                // Life in the hovered region: how lush, how many species, and the most common.
+                if let Some(b) = game.life.as_ref().filter(|b| b.env.is_ready() && !w.is_water(i)) {
+                    let (x, y) = w.grid.xy(i);
+                    let r = b.env.region_of(x, y);
+                    let top = b.top_at(r, 1);
+                    let count = b.living().filter(|s| b.present(s, r)).count();
+                    ui.separator();
+                    let lush = if b.env.capacity[r] > 0.0 { b.plants[r] / b.env.capacity[r] * 100.0 } else { 0.0 };
+                    ui.label(format!("🌿 {lush:.0}%"));
+                    ui.label(format!("· {count} species"));
+                    // Rust: `top.first()` is an Option<&(u32, f32)>; the pattern `Some(&(id, _))` copies the id out.
+                    if let Some(&(id, _)) = top.first() {
+                        ui.label(RichText::new(format!("· mostly {}", b.species[id as usize].name)).weak());
+                    }
+                }
                 ui.separator();
                 // Name and kind of the feature under the cursor.
                 if let Some(f) = w.feature_at(i) {
@@ -118,8 +160,12 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
     });
 }
 
-/// Right-hand panel for the selected feature: info + rename.
+/// Right-hand panel for the selected feature (info + rename) or species.
 pub fn selection_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
+    if game.species_sel.is_some() {
+        species_panel(ui, game, now);
+        return;
+    }
     // Rust: both must be Some, otherwise return; as_ref borrows the world instead of moving it.
     let (Some(sel), Some(world)) = (game.selection, game.world.as_ref()) else {
         return;
@@ -432,11 +478,11 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
 
     if let Some(path) = save_to {
         // Don't save half-updated data.
-        if game.recompute_job.is_some() || game.derived_dirty {
+        if game.busy() {
             game.toast("Wait for the map to finish updating, then save.", now);
         } else if let Some(w) = &game.world {
-            // Rust: match on Result<(), SaveError>: Ok(()) matches success with no value.
-            match worldgen::save::save_file(&path, w) {
+            // Rust: match on Result<(), SaveError>: Ok(()) matches success with no value. as_ref() lends the biosphere without moving it.
+            match life::save::save_file(&path, w, game.life.as_ref()) {
                 Ok(()) => {
                     // Rust: file_stem() is an Option (None for paths like ".."); unwrap() is safe since we built this path from a name.
                     game.toast(format!("Saved {}", path.file_stem().unwrap().to_string_lossy()), now);
@@ -449,9 +495,9 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
     }
     // Load replaces the current world.
     if let Some(path) = load_from {
-        match worldgen::save::load_file(&path) {
-            Ok(w) => {
-                game.set_world(w);
+        match life::save::load_file(&path) {
+            Ok(life::save::Planet { world, life }) => {
+                game.set_world(world, life);
                 game.files.save_name = path.file_stem().unwrap().to_string_lossy().into_owned();
                 game.files.open = false;
                 game.toast("World loaded", now);
@@ -463,11 +509,15 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
 
 // Centred progress bar while a world generates.
 pub fn progress_overlay(ctx: &egui::Context, game: &Game) {
-    // Rust: early return unless a world is being generated.
-    let Some(job) = &game.gen_job else { return };
+    // Rust: matching a tuple of two Option references; the world job wins if both are running, and with neither we return early.
+    let (title, job) = match (&game.gen_job, &game.life_job) {
+        (Some(j), _) => ("Creating world", j.progress()),
+        (None, Some(j)) => ("Bringing forth life", j.progress()),
+        (None, None) => return,
+    };
     // Latest stage and fraction from the worker; the window repaints continuously below.
-    let (stage, frac) = job.progress();
-    egui::Window::new("Creating world")
+    let (stage, frac) = job;
+    egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         .title_bar(false)
@@ -475,7 +525,7 @@ pub fn progress_overlay(ctx: &egui::Context, game: &Game) {
         .show(ctx, |ui| {
             ui.set_width(320.0);
             ui.vertical_centered(|ui| {
-                ui.heading("Creating world");
+                ui.heading(title);
                 ui.add_space(6.0);
                 ui.add(egui::ProgressBar::new(frac).animate(true));
                 ui.label(format!("{stage}…"));
@@ -495,8 +545,11 @@ pub fn help_window(ctx: &egui::Context, game: &mut Game) {
                 ("Right/middle drag", "Pan (left drag too, in Select)"),
                 ("WASD / arrows", "Pan"),
                 ("1 / 2", "Terrain / political map"),
-                ("Q / E / R", "Select / raise / lower land"),
-                ("Click", "Select an ocean, sea, lake or landmass"),
+                ("Q / E / R / T", "Select / raise land / lower land / smite"),
+                ("Click", "Select an ocean, sea, lake, landmass or herd"),
+                ("Space", "Pause / resume time"),
+                ("L", "Cycle life overlay"),
+                ("B", "Bestiary (all species)"),
                 ("Esc", "Clear selection"),
             ] {
                 ui.label(RichText::new(k).strong());
@@ -550,8 +603,21 @@ pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
         if i.key_pressed(egui::Key::R) {
             game.tool = Tool::Lower;
         }
+        if i.key_pressed(egui::Key::T) {
+            game.tool = Tool::Smite;
+        }
+        if i.key_pressed(egui::Key::Space) {
+            game.sim.paused = !game.sim.paused;
+        }
+        if i.key_pressed(egui::Key::L) {
+            game.overlay = game.overlay.next();
+        }
+        if i.key_pressed(egui::Key::B) && game.life.is_some() {
+            game.bestiary_open = !game.bestiary_open;
+        }
         if i.key_pressed(egui::Key::Escape) {
             game.selection = None;
+            game.species_sel = None;
         }
     });
 }
@@ -578,4 +644,370 @@ fn thousands(v: f64) -> String {
         out.push(c);
     }
     out
+}
+
+// Pause/play, speed buttons and the year, laid out right-to-left inside the top bar.
+fn time_controls(ui: &mut egui::Ui, game: &mut Game) {
+    let Some(b) = &game.life else {
+        ui.label(RichText::new("No life yet").weak());
+        return;
+    };
+    // Rust: the year is copied out first, so the immutable borrow `b` ends before game.sim is changed below.
+    let year = b.year;
+    let measured = game.sim.measured;
+    // Show the real rate when the CPU can't keep up with the chosen speed.
+    let wanted = SPEEDS[game.sim.speed];
+    let slow = !game.sim.paused && measured > 0.0 && measured < wanted * 0.8;
+    let year_text = RichText::new(format!("Year {}", thousands(year as f64))).strong().monospace();
+    ui.label(year_text).on_hover_text(if slow {
+        format!("Running at {measured:.0} years/s (the simulation can't go faster on this machine)")
+    } else {
+        "Years since your world's history began".to_string()
+    });
+    // Speed buttons, fastest first because the layout runs right to left.
+    for (i, s) in SPEEDS.iter().enumerate().rev() {
+        let label = format!("{s:.0}×");
+        if ui.selectable_label(!game.sim.paused && game.sim.speed == i, label).on_hover_text(format!("{s:.0} years per second")).clicked() {
+            game.sim.speed = i;
+            game.sim.paused = false;
+        }
+    }
+    let icon = if game.sim.paused { "▶" } else { "⏸" };
+    if ui.button(icon).on_hover_text("Pause / resume (Space)").clicked() {
+        game.sim.paused = !game.sim.paused;
+    }
+}
+
+// Words for traits, for the species panel.
+fn mass_text(kg: f32) -> String {
+    if kg < 1.0 {
+        format!("{:.0} g", kg * 1000.0)
+    } else if kg < 1000.0 {
+        format!("{kg:.1} kg")
+    } else {
+        format!("{:.1} t", kg / 1000.0)
+    }
+}
+
+/// "3.4 million", "52,000", "870".
+fn approx(n: f64) -> String {
+    if n >= 1e9 {
+        format!("{:.1} billion", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.1} million", n / 1e6)
+    } else if n >= 1e4 {
+        // Round to the nearest thousand.
+        thousands((n / 1000.0).round() * 1000.0)
+    } else {
+        thousands(n)
+    }
+}
+
+/// "Large herbivore · flies" style one-line description.
+fn describe(s: &Species) -> String {
+    let t = &s.traits;
+    let moves = if t.flight { "flies" } else { "walks" };
+    format!("{} {} · {}", t.size_label(), t.diet().label().to_lowercase(), moves)
+}
+
+// Little swatch-and-icon picture of a species.
+fn portrait(ui: &mut egui::Ui, s: &Species, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6.0, Color32::from_rgb(54, 70, 52));
+    let t = &s.traits;
+    let col = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+    let dark = Color32::from_rgb(t.color[0] / 3, t.color[1] / 3, t.color[2] / 3);
+    let at = rect.center();
+    let s_px = rect.height() * 0.7;
+    if t.flight {
+        herds::bird(&p, at, s_px, col, dark, 0.6);
+    } else {
+        herds::animal(&p, at, s_px, 1.0, col, dark, 0.6, t);
+    }
+}
+
+/// Side panel for the selected species: description, traits, lineage, rename and smite.
+fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
+    // Rust: a let-else chain: return unless a species is selected and life exists.
+    let (Some(id), Some(b)) = (game.species_sel, game.life.as_ref()) else { return };
+    let Some(s) = b.species.get(id as usize) else {
+        game.species_sel = None;
+        return;
+    };
+    // Actions to apply after the panel closure (it holds borrows of `b`).
+    let mut rename: Option<String> = None;
+    let mut pick: Option<u32> = None;
+    let mut centre: Option<(u32, u32)> = None;
+    let mut show_range = false;
+    let mut close = false;
+    let mut ask_exterminate = false;
+    let mut spare = false;
+    let mut exterminate = false;
+    let confirming = game.confirm_exterminate == Some(id);
+    // Rust: `&mut game.species_rename` is a mutable borrow of one field, while `b` borrows game.life; separate fields, so both are allowed at once.
+    let rename_buf = &mut game.species_rename;
+    egui::Panel::right("species").resizable(false).default_size(280.0).show(ui, |ui| {
+        ui.add_space(6.0);
+        // The name gets its own line and wraps if long (Roman capitals are wide).
+        // Rust: Label::new(...).wrap() builds a label widget that breaks onto several lines instead of overflowing.
+        ui.add(egui::Label::new(RichText::new(&s.name).heading()).wrap());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(s.scientific()).italics().weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            portrait(ui, s, egui::vec2(72.0, 48.0));
+            ui.vertical(|ui| {
+                ui.label(describe(s));
+                match s.extinct {
+                    Some((year, life::Extinction::Smitten)) => {
+                        ui.colored_label(Color32::from_rgb(255, 120, 90), format!("Smitten by you in year {year}"));
+                    }
+                    Some((year, life::Extinction::Natural)) => {
+                        ui.colored_label(Color32::from_rgb(220, 160, 120), format!("Extinct since year {year}"));
+                    }
+                    None => {
+                        ui.label(format!("Population ≈ {}", approx(b.head_count(s))));
+                    }
+                }
+            });
+        });
+        if s.custom_name {
+            ui.label(RichText::new("Named by you").weak());
+        }
+        ui.separator();
+        let t = &s.traits;
+        egui::Grid::new("traits").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
+            // Rust: a closure that adds one row; `ui` is passed in as an argument rather than captured, so the closure itself needn't be `mut`.
+            let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                ui.label(RichText::new(k).weak());
+                ui.label(v);
+                ui.end_row();
+            };
+            row(ui, "Body mass", mass_text(t.mass_kg));
+            row(ui, "Diet", format!("{:.0}% plants, {:.0}% meat", (1.0 - t.carnivory) * 100.0, t.carnivory * 100.0));
+            let wet = match t.moist_opt {
+                m if m < 0.25 => "dry",
+                m if m < 0.6 => "moderate",
+                _ => "wet",
+            };
+            row(ui, "Climate", format!("{:.0} °C (±{:.0}), {wet}", t.temp_opt, t.temp_tol));
+            let habitat = match t.forest {
+                f if f < 0.35 => "Open country",
+                f if f < 0.65 => "Woodland edges",
+                _ => "Forest",
+            };
+            row(ui, "Habitat", habitat.to_string());
+            let social = match (t.sociality, t.flight) {
+                (x, _) if x < 0.25 => "Solitary",
+                (x, _) if x < 0.6 => "Small groups",
+                (_, true) => "Flocks",
+                _ => "Herds",
+            };
+            row(ui, "Lives in", social.to_string());
+            let temper = match t.temperament {
+                x if x < 0.3 => "Docile",
+                x if x < 0.7 => "Wary",
+                _ => "Aggressive",
+            };
+            row(ui, "Temperament", temper.to_string());
+            if s.is_alive() {
+                row(ui, "Range", format!("{} km²", approx(b.range_km2(s))));
+            }
+            row(ui, "Native to", s.origin.clone());
+            let since = if s.parent.is_none() && s.born == 0 { "Before history".to_string() } else { format!("Year {}", s.born) };
+            row(ui, "Appeared", since);
+        });
+        // Lineage: clickable parent and children.
+        ui.separator();
+        if let Some(pid) = s.parent {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Descended from").weak());
+                if ui.link(&b.species[pid as usize].name).clicked() {
+                    pick = Some(pid);
+                }
+            });
+        } else {
+            ui.label(RichText::new("A founding species of this world").weak());
+        }
+        if !s.children.is_empty() {
+            ui.label(RichText::new("Gave rise to").weak());
+            ui.horizontal_wrapped(|ui| {
+                for &c in &s.children {
+                    let child = &b.species[c as usize];
+                    let text = if child.is_alive() { RichText::new(&child.name) } else { RichText::new(&child.name).strikethrough() };
+                    if ui.link(text).clicked() {
+                        pick = Some(c);
+                    }
+                }
+            });
+        }
+        ui.separator();
+        ui.label("Rename");
+        let edit = ui.text_edit_singleline(rename_buf);
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            if (ui.button("Apply").clicked() || enter) && !rename_buf.trim().is_empty() {
+                rename = Some(rename_buf.clone());
+            }
+            if ui.button("Revert").clicked() {
+                *rename_buf = s.name.clone();
+            }
+        });
+        if s.is_alive() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Show range").clicked() {
+                    show_range = true;
+                }
+                if ui.button("Centre map here").clicked() {
+                    // The densest region's centre, in world cells.
+                    if let Some(r) = s.densest_region() {
+                        let (rx, ry) = life::env::rxy(r);
+                        let c = b.env.cell as u32;
+                        centre = Some((rx as u32 * c + c / 2, ry as u32 * c + c / 2));
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            // Two-step: first click asks, second confirms.
+            if confirming {
+                ui.colored_label(Color32::from_rgb(255, 150, 120), format!("Wipe out every {}?", s.name));
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("⚡ Yes, smite them").color(Color32::from_rgb(255, 110, 80))).clicked() {
+                        exterminate = true;
+                    }
+                    if ui.button("Spare them").clicked() {
+                        spare = true;
+                    }
+                });
+            } else if ui.button(RichText::new("⚡ Exterminate…").color(Color32::from_rgb(255, 130, 100))).clicked() {
+                ask_exterminate = true;
+            }
+        }
+    });
+    // Apply deferred actions now that the borrows of `b` and the rename buffer have ended.
+    if let Some(name) = rename {
+        if let Some(b) = game.life.as_mut() {
+            b.rename(id, &name);
+        }
+        game.toast(format!("Renamed to {}", name.trim()), now);
+    }
+    if exterminate {
+        let name = game.life.as_ref().map(|b| b.species[id as usize].name.clone()).unwrap_or_default();
+        if let Some(b) = game.life.as_mut() {
+            b.exterminate(id);
+        }
+        game.confirm_exterminate = None;
+        game.toast(format!("The {name} are no more"), now);
+    } else if ask_exterminate {
+        game.confirm_exterminate = Some(id);
+    } else if spare {
+        game.confirm_exterminate = None;
+    }
+    if show_range {
+        game.overlay = Overlay::Range;
+    }
+    if let Some(c) = centre {
+        game.center_on = Some(c);
+    }
+    if let Some(p) = pick {
+        game.select_species(Some(p));
+    }
+    if close {
+        game.species_sel = None;
+    }
+}
+
+/// Every species, grouped, with a search box and recent history.
+pub fn bestiary_window(ctx: &egui::Context, game: &mut Game) {
+    if !game.bestiary_open {
+        return;
+    }
+    let Some(b) = game.life.as_ref() else { return };
+    let mut open = true;
+    let mut pick: Option<u32> = None;
+    let filter = game.bestiary_filter.to_lowercase();
+    egui::Window::new("Bestiary").open(&mut open).default_size([320.0, 480.0]).show(ctx, |ui| {
+        let living = b.living().count();
+        let extinct = b.species.len() - living;
+        ui.label(format!("{living} living species · {extinct} extinct · year {}", thousands(b.year as f64)));
+        ui.horizontal(|ui| {
+            ui.label("Filter");
+            ui.text_edit_singleline(&mut game.bestiary_filter);
+        });
+        ui.checkbox(&mut game.bestiary_extinct, "Show extinct species");
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Groups: fliers first by body plan, then walkers by diet.
+            // Rust: an array of (title, test) pairs, where each test is a closure coerced to a function pointer (they capture nothing).
+            let groups: [(&str, fn(&Species) -> bool); 4] = [
+                ("Herbivores", |s| !s.traits.flight && s.traits.diet() == Diet::Herbivore),
+                ("Omnivores", |s| !s.traits.flight && s.traits.diet() == Diet::Omnivore),
+                ("Carnivores", |s| !s.traits.flight && s.traits.diet() == Diet::Carnivore),
+                ("Birds", |s| s.traits.flight),
+            ];
+            for (title, test) in groups {
+                let mut items: Vec<&Species> = b
+                    .species
+                    .iter()
+                    .filter(|s| test(s))
+                    .filter(|s| s.is_alive() || game.bestiary_extinct)
+                    .filter(|s| filter.is_empty() || s.name.to_lowercase().contains(&filter) || s.scientific().to_lowercase().contains(&filter))
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                // Living first, most numerous first.
+                items.sort_by(|x, y| y.is_alive().cmp(&x.is_alive()).then(y.total.total_cmp(&x.total)));
+                egui::CollapsingHeader::new(format!("{title} ({})", items.len())).default_open(true).show(ui, |ui| {
+                    for s in items {
+                        ui.horizontal(|ui| {
+                            // Colour swatch.
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            let c = s.traits.color;
+                            ui.painter().rect_filled(r, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
+                            let text = if s.is_alive() { RichText::new(&s.name) } else { RichText::new(&s.name).strikethrough().weak() };
+                            let resp = ui.selectable_label(game.species_sel == Some(s.id), text).on_hover_text(describe(s));
+                            if resp.clicked() {
+                                pick = Some(s.id);
+                            }
+                            if s.is_alive() {
+                                ui.label(RichText::new(approx(b.head_count(s))).weak().small());
+                            }
+                        });
+                    }
+                });
+            }
+            // Recent history, newest first.
+            egui::CollapsingHeader::new("History").default_open(false).show(ui, |ui| {
+                if b.events.is_empty() {
+                    ui.label(RichText::new("Nothing yet.").weak());
+                }
+                // Rust: rev() walks the events backwards; take(60) stops after 60.
+                for e in b.events.iter().rev().take(60) {
+                    let name = |id: u32| b.species[id as usize].name.as_str();
+                    let text = match &e.kind {
+                        life::EventKind::Speciation { parent, child } => {
+                            format!("Year {}: {} arose from {}", e.year, name(*child), name(*parent))
+                        }
+                        life::EventKind::Extinction { species, cause } => match cause {
+                            life::Extinction::Natural => format!("Year {}: {} died out", e.year, name(*species)),
+                            life::Extinction::Smitten => format!("Year {}: {} smitten", e.year, name(*species)),
+                        },
+                    };
+                    ui.label(RichText::new(text).small());
+                }
+            });
+        });
+    });
+    game.bestiary_open = open;
+    if let Some(id) = pick {
+        game.select_species(Some(id));
+    }
 }

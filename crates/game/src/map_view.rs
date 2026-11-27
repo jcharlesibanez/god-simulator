@@ -3,10 +3,14 @@
 //! The world texture uses `Repeat` wrapping, so the east-west wrap is just a
 //! UV rectangle that runs past [0, 1] horizontally.
 
+use crate::herds;
+use crate::fonts;
 use crate::state::{Game, Tool};
 // Rust: egui is an "immediate mode" GUI: the whole UI is described again in code every frame, rather than built once as objects.
 use bevy_egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
-use worldgen::render::MapMode;
+use worldgen::labels::LabelPath;
+use worldgen::render::{self, MapMode};
+use worldgen::rivers::RiverPath;
 use worldgen::{FeatureKind, World};
 
 // Most screen points per cell when zoomed in.
@@ -113,12 +117,24 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     // Rust: matching on an enum field. Tool::Raise | Tool::Lower shares one arm.
     match game.tool {
         Tool::Select => {
-            // Click selects the feature under the cursor.
+            // Click selects a herd's species if one is under the cursor, otherwise the feature there.
             if resp.clicked() {
+                let pos = resp.interact_pointer_pos();
+                // Rust: `pos.and_then(|p| ...)` runs the hit test only if there is a click position.
+                if let Some(id) = pos.and_then(|p| herds::hit(&game.herd_hits, p)) {
+                    // Set the fields directly: calling game.select_species() would borrow all of `game`
+                    // while `world` (borrowed from game.world) is still in use.
+                    game.species_sel = Some(id);
+                    game.selection = None;
+                    game.confirm_exterminate = None;
+                    if let Some(life) = &game.life {
+                        game.species_rename = life.species[id as usize].name.clone();
+                    }
                 // Rust: a closure can be passed by name (cell_at) where a function is expected.
-                if let Some((_, _, i)) = resp.interact_pointer_pos().and_then(cell_at) {
+                } else if let Some((_, _, i)) = pos.and_then(cell_at) {
                     let id = world.feature_of[i];
                     game.selection = Some(id);
+                    game.species_sel = None;
                     game.rename_buf = world.features[id as usize].name.clone();
                 }
             }
@@ -146,10 +162,26 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
                 game.derived_dirty = true;
             }
         }
+        Tool::Smite => {
+            // Strike while the left button is held: ~95% of animals at the centre per second.
+            let held = resp.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+            if held {
+                // Rust: `if let (Some(..), Some(..))` needs both a cell under the cursor and a biosphere.
+                if let (Some((x, y, _)), Some(life)) = (pointer.and_then(cell_at), game.life.as_mut()) {
+                    let only = if game.smite_selected_only { game.species_sel } else { None };
+                    let strength = 1.0 - (-3.0 * dt.min(0.1)).exp();
+                    life.smite(&world.grid, x, y, game.brush_radius, strength, only);
+                }
+            }
+        }
     }
 
     // --- Draw ---
-    let tex = game.layers.texture(&ctx, world, game.mode);
+    // Screen pixels covered by one map texel (the map has `s` texels per cell), to pick a level of detail.
+    let s = worldgen::render::detail_scale(&world.grid) as f32;
+    let texel_px = zoom / s;
+    let tex = game.layers.texture(&ctx, world, game.mode, texel_px);
     // Visible part of the map in texture coordinates; x can go past [0, 1] and Repeat wraps it.
     let uv = Rect::from_min_max(
         egui::pos2(
@@ -163,21 +195,58 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     );
     // Rust: Color32::WHITE is an associated constant on the Color32 type.
     painter.image(tex, rect, uv, Color32::WHITE);
+    let xf = herds::ViewXf { cx, cy, zoom, rect };
+    // Atlas-style latitude/longitude grid on the political map.
+    if game.mode == MapMode::Political {
+        draw_graticule(&painter, world, xf);
+    }
+    // Rivers as vector lines, crisp at any zoom.
+    game.layers.vectors(world);
+    draw_rivers(&painter, world, &game.layers.rivers, game.mode, xf);
+    // Life overlay (vegetation, biodiversity, a species' range) on top of the base map.
+    if let Some(otex) =
+        game.layers.life_overlay(&ctx, world, game.life.as_ref(), game.overlay, game.species_sel, now, texel_px)
+    {
+        painter.image(otex, rect, uv, Color32::WHITE);
+    }
     // Selection highlight drawn on top with the same mapping.
     if let Some(sel) = game.selection {
-        let stex = game.layers.selection(&ctx, world, sel);
-        painter.image(stex, rect, uv, Color32::WHITE);
+        if let Some(stex) = game.layers.selection(&ctx, world, sel, texel_px) {
+            painter.image(stex, rect, uv, Color32::WHITE);
+        }
     }
 
-    draw_labels(&painter, world, game.mode, game.selection, cx, cy, zoom, rect);
+    draw_labels(&painter, world, &game.layers.labels, game.mode, game.selection, xf);
+
+    // Herds and flocks, when zoomed in far enough.
+    if let Some(life) = &game.life {
+        herds::draw(&painter, world, life, xf, game.sim.anim, game.species_sel, &mut game.herd_hits);
+        // Name the species under the cursor (in Select mode).
+        if game.tool == Tool::Select {
+            if let Some(id) = pointer.and_then(|p| herds::hit(&game.herd_hits, p)) {
+                let p = pointer.unwrap() + Vec2::new(14.0, -6.0);
+                let name = &life.species[id as usize].name;
+                let font = FontId::proportional(14.0);
+                let galley = painter.layout_no_wrap(name.clone(), font, Color32::WHITE);
+                let bg = Rect::from_min_size(p - Vec2::new(4.0, 2.0), galley.size() + Vec2::new(8.0, 4.0));
+                painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
+                painter.galley(p, galley, Color32::WHITE);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+    } else {
+        game.herd_hits.clear();
+    }
+    draw_legend(&painter, game, rect);
 
     // Brush cursor.
     if game.tool != Tool::Select {
         if let Some(p) = pointer {
-            let color = if game.tool == Tool::Raise {
-                Color32::from_rgb(255, 200, 80)
-            } else {
-                Color32::from_rgb(90, 170, 255)
+            // Rust: match on the tool to pick a colour; `_` covers Lower (Select never gets here).
+            let color = match game.tool {
+                Tool::Raise => Color32::from_rgb(255, 200, 80),
+                Tool::Smite => Color32::from_rgb(255, 70, 50),
+                _ => Color32::from_rgb(90, 170, 255),
             };
             painter.circle_stroke(p, game.brush_radius * zoom, Stroke::new(1.5, color));
         }
@@ -193,8 +262,35 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             Color32::from_rgb(255, 230, 150),
         );
     }
-    // Rust: `now` isn't used yet; this silences the unused-parameter warning.
-    let _ = now;
+}
+
+// Colour scale for the life overlay, in the bottom-left corner of the map.
+fn draw_legend(painter: &egui::Painter, game: &Game, rect: Rect) {
+    // Rust: let-else with a reference pattern: `Some(l)` borrows the legend inside the Option.
+    let Some(l) = &game.layers.overlay_legend else { return };
+    if game.overlay == life::render::Overlay::Off {
+        return;
+    }
+    let title = game.overlay.label();
+    let origin = rect.left_bottom() + Vec2::new(12.0, -54.0);
+    let bg = Rect::from_min_size(origin, Vec2::new(210.0, 44.0));
+    painter.rect_filled(bg, 4.0, Color32::from_black_alpha(170));
+    let font = FontId::proportional(12.0);
+    painter.text(origin + Vec2::new(8.0, 4.0), Align2::LEFT_TOP, title, font.clone(), Color32::WHITE);
+    // Gradient bar drawn as thin slices between the two end colours.
+    let bar = Rect::from_min_size(origin + Vec2::new(8.0, 20.0), Vec2::new(194.0, 8.0));
+    let steps = 32;
+    for k in 0..steps {
+        let t = k as f32 / (steps - 1) as f32;
+        // Rust: std::array::from_fn builds the [u8; 3] colour element by element.
+        let c: [u8; 3] = std::array::from_fn(|i| (l.colors[0][i] as f32 * (1.0 - t) + l.colors[1][i] as f32 * t) as u8);
+        let x0 = bar.left() + bar.width() * k as f32 / steps as f32;
+        let slice = Rect::from_min_max(egui::pos2(x0, bar.top()), egui::pos2(x0 + bar.width() / steps as f32 + 0.5, bar.bottom()));
+        painter.rect_filled(slice, 0.0, Color32::from_rgb(c[0], c[1], c[2]));
+    }
+    let small = FontId::proportional(10.0);
+    painter.text(bar.left_bottom() + Vec2::new(0.0, 2.0), Align2::LEFT_TOP, &l.low, small.clone(), Color32::LIGHT_GRAY);
+    painter.text(bar.right_bottom() + Vec2::new(0.0, 2.0), Align2::RIGHT_TOP, &l.high, small, Color32::LIGHT_GRAY);
 }
 
 // Convert a screen point to world-cell coordinates for the current view.
@@ -205,18 +301,47 @@ fn screen_to_world(cx: f32, cy: f32, zoom: f32, rect: Rect, p: Pos2) -> Pos2 {
     )
 }
 
-// Rust: #[allow(..)] silences a specific lint. Clippy is Rust's official linter (`cargo clippy`).
-#[allow(clippy::too_many_arguments)]
+/// How a kind of feature is lettered.
+struct LabelStyle {
+    family: &'static str,
+    /// Smallest and largest text height in screen points.
+    min: f32,
+    max: f32,
+    /// Text height as a share of the feature's width across the label curve.
+    fill: f32,
+    /// Extra space between letters, as a share of the text height.
+    tracking: f32,
+    upper: bool,
+}
+
+// Cartographic convention: oceans and continents in spaced Roman capitals;
+// seas and lakes in italic (water names lean); islands upright.
+fn label_style(kind: FeatureKind) -> LabelStyle {
+    match kind {
+        FeatureKind::Ocean => LabelStyle { family: fonts::ROMAN, min: 12.0, max: 34.0, fill: 0.3, tracking: 0.55, upper: true },
+        FeatureKind::Continent => LabelStyle { family: fonts::ROMAN, min: 12.0, max: 40.0, fill: 0.42, tracking: 0.4, upper: true },
+        FeatureKind::Sea => LabelStyle { family: fonts::GARAMOND_ITALIC, min: 12.0, max: 26.0, fill: 0.45, tracking: 0.12, upper: false },
+        FeatureKind::Island => LabelStyle { family: fonts::GARAMOND, min: 11.0, max: 24.0, fill: 0.5, tracking: 0.08, upper: false },
+        FeatureKind::Lake => LabelStyle { family: fonts::GARAMOND_ITALIC, min: 11.0, max: 22.0, fill: 0.5, tracking: 0.06, upper: false },
+    }
+}
+
+// One letter placed on screen: its galley (laid-out text), centre and rotation.
+struct Glyph {
+    galley: std::sync::Arc<egui::Galley>,
+    centre: Pos2,
+    angle: f32,
+}
+
 fn draw_labels(
     painter: &egui::Painter,
     world: &World,
+    paths: &[Option<LabelPath>],
     mode: MapMode,
     selection: Option<u32>,
-    cx: f32,
-    cy: f32,
-    zoom: f32,
-    rect: Rect,
+    xf: herds::ViewXf,
 ) {
+    let rect = xf.rect;
     let w = world.grid.width as f32;
     // Rust: shadowing: the new `painter` (clipped to the map) hides the borrowed one passed in.
     let painter = painter.with_clip_rect(rect);
@@ -236,92 +361,222 @@ fn draw_labels(
     // Selected feature first, then by priority, then biggest first.
     // Rust: tuples sort element by element, which gives a multi-level sort. false < true, so the selected feature (false) comes first.
     order.sort_by_key(|f| (selection != Some(f.id), priority(f.kind), std::cmp::Reverse(f.cells)));
-    // Rectangles of labels already drawn, for overlap checks.
+    // Letter boxes already drawn, for overlap checks.
     let mut placed: Vec<Rect> = Vec::new();
+    let period = w * xf.zoom;
     for f in order {
         let selected = selection == Some(f.id);
-        // Rust: this line ends with an end-of-line comment.
-        let extent = (f.cells as f32).sqrt() * zoom; // rough on-screen size
-        let room = f.anchor_room as f32 * zoom;
-        // Hide labels for features too small on screen, or without room for text.
-        let visible = selected
-            || match f.kind {
-                FeatureKind::Ocean => extent > 120.0,
-                FeatureKind::Continent => extent > 80.0 && room > 10.0,
-                FeatureKind::Sea | FeatureKind::Island => extent > 90.0 && room > 12.0,
-                FeatureKind::Lake => extent > 110.0 && room > 14.0,
-            };
-        if !visible {
+        let st = label_style(f.kind);
+        let text = if st.upper { f.name.to_uppercase() } else { f.name.clone() };
+        let (fg, halo) = label_colors(mode, f.kind.is_water(), selected);
+        let font_at = |sz: f32| fonts::font(st.family, sz);
+        // Letter widths in ems: measured at a fixed reference size, since text width scales linearly with size.
+        let reference = 32.0;
+        let widths: Vec<f32> = text
+            .chars()
+            .map(|ch| painter.layout_no_wrap(ch.to_string(), font_at(reference), fg).size().x / reference)
+            .collect();
+        let n = widths.len().max(1) as f32;
+        let em_width: f32 = widths.iter().sum::<f32>() + st.tracking * (n - 1.0);
+        // Candidate baselines: the curve through the feature (if it has one), and as a fallback a
+        // straight line across the largest circle that fits inside the feature (so it can't cross the coast).
+        let (ax, ay) = (f.anchor.0 as f32 + 0.5, f.anchor.1 as f32 + 0.5);
+        let half = (f.anchor_room as f32).max(1.0);
+        let straight = (vec![[ax - half, ay], [ax + half, ay]], f.anchor_room as f32 * 1.2 + 1.0);
+        let mut candidates = vec![straight];
+        // Rust: `paths.get(i)` is an Option<&Option<LabelPath>>; `.and_then(|p| p.as_ref())` flattens it to Option<&LabelPath>.
+        if let Some(p) = paths.get(f.id as usize).and_then(|p| p.as_ref()) {
+            candidates.push((p.points.clone(), p.thickness));
+        }
+        // Size from the feature's width, then shrunk so the name fits along the line (in screen points).
+        let fit = |(pts, thickness): &(Vec<[f32; 2]>, f32)| {
+            let line: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(p[0], p[1])).collect();
+            let len: f32 = line.windows(2).map(|s| s[0].distance(s[1])).sum();
+            let size = (thickness * xf.zoom * st.fill).min(st.max).min(0.92 * len / em_width);
+            (line, len, size)
+        };
+        let mut fits: Vec<(Vec<Pos2>, f32, f32)> = candidates.iter().map(fit).collect();
+        // Use the curve (the last candidate) whenever the name fits on it legibly.
+        let best = if fits.len() == 2 && fits[1].2 >= st.min { 1 } else if fits.len() == 2 && fits[1].2 >= fits[0].2 { 1 } else { 0 };
+        // Rust: swap_remove moves the chosen element out of the Vec (we don't need the rest).
+        let (line, len, size) = fits.swap_remove(best);
+        if size < st.min && !selected {
             continue;
         }
-        // Font size grows with on-screen size, within limits per kind.
-        let size = match f.kind {
-            FeatureKind::Ocean => (extent * 0.045).clamp(12.0, 26.0),
-            FeatureKind::Continent => (extent * 0.06).clamp(12.0, 30.0),
-            _ => (extent * 0.07).clamp(10.0, 18.0),
-        };
-        // Oceans and continents get spaced capitals.
-        let text = match f.kind {
-            FeatureKind::Ocean | FeatureKind::Continent => spaced_caps(&f.name),
-            _ => f.name.clone(),
-        };
-        // Rust: a function returning a tuple, destructured straight into two variables.
-        let (fg, halo) = label_colors(mode, f.kind.is_water(), selected);
-        let font = FontId::proportional(size);
-
-        // Screen position of the label anchor; one map-width apart on screen is `period`.
-        let base_x = rect.center().x + (f.anchor.0 as f32 + 0.5 - cx) * zoom;
-        let sy = rect.center().y + (f.anchor.1 as f32 + 0.5 - cy) * zoom;
-        let period = w * zoom;
+        let size = size.max(if selected { st.min } else { 0.0 });
+        let total = em_width * size;
+        // Lay letters out along the curve, centred.
+        let mut glyphs: Vec<Glyph> = Vec::new();
+        let mut at = (len - total) / 2.0;
+        for (ch, cw) in text.chars().zip(&widths) {
+            let gw = cw * size;
+            let (p, angle) = point_on(&line, at + gw / 2.0);
+            if !ch.is_whitespace() {
+                let galley = painter.layout_no_wrap(ch.to_string(), font_at(size), fg);
+                glyphs.push(Glyph { galley, centre: p, angle });
+            }
+            at += gw + st.tracking * size;
+        }
         // Draw every wrapped copy that lands on screen.
-        let k0 = ((rect.left() - base_x) / period).floor() as i32 - 1;
+        let base_x = line.first().map(|p| p.x).unwrap_or(0.0);
+        let k0 = ((rect.left() - base_x - len) / period).floor() as i32 - 1;
         let k1 = ((rect.right() - base_x) / period).ceil() as i32 + 1;
         // Rust: `..=` makes the range include k1.
         for k in k0..=k1 {
-            let sx = base_x + k as f32 * period;
-            // Skip copies well off screen.
-            if sx < rect.left() - 400.0 || sx > rect.right() + 400.0 {
-                continue;
-            }
-            let pos = egui::pos2(sx, sy);
-            // Rust: layout_no_wrap takes ownership of its String, so we clone; `text` is still needed below.
-            let galley = painter.layout_no_wrap(text.clone(), font.clone(), fg);
-            // Skip if it would overlap an earlier label (the selected one always draws).
-            let r = Rect::from_center_size(pos, galley.size()).expand(3.0);
+            let shift = Vec2::new(k as f32 * period, 0.0);
+            // Letter boxes for this copy, to test overlaps.
+            let boxes: Vec<Rect> = glyphs.iter().map(|g| Rect::from_center_size(g.centre + shift, Vec2::splat(size * 0.8))).collect();
             // Rust: any() returns true as soon as the closure returns true for one item.
-            if !selected && placed.iter().any(|p| p.intersects(r)) {
+            if !boxes.iter().any(|b| rect.intersects(*b)) {
                 continue;
             }
-            placed.push(r);
-            // Draw a halo by drawing the text offset in 8 directions in the outline colour, then the text on top.
-            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)] {
-                // Rust: `pos + Vec2` works because egui implements the Add trait (operator overloading) for these types.
-                painter.text(pos + Vec2::new(dx, dy), Align2::CENTER_CENTER, &text, font.clone(), halo);
+            // Skip if it would overlap an earlier label (the selected one always draws).
+            if !selected && boxes.iter().any(|b| placed.iter().any(|p| p.intersects(*b))) {
+                continue;
             }
-            painter.text(pos, Align2::CENTER_CENTER, &text, font.clone(), fg);
+            placed.extend(boxes);
+            for g in &glyphs {
+                draw_glyph(&painter, g, shift, fg, halo, size);
+            }
         }
     }
+}
+
+// The point `dist` along a screen polyline, and the direction of travel there (radians).
+fn point_on(line: &[Pos2], dist: f32) -> (Pos2, f32) {
+    let mut d = dist;
+    let segments = line.len().saturating_sub(1);
+    // Rust: windows(2) yields each consecutive pair of points; enumerate adds the segment's index.
+    for (i, s) in line.windows(2).enumerate() {
+        let l = s[0].distance(s[1]);
+        // Stop on the segment containing `dist` (or the last one, if `dist` runs past the end).
+        if d <= l || i + 1 == segments {
+            let t = if l > 0.0 { (d / l).clamp(0.0, 1.0) } else { 0.0 };
+            let v = s[1] - s[0];
+            return (s[0] + v * t, v.y.atan2(v.x));
+        }
+        d -= l;
+    }
+    (line[0], 0.0)
+}
+
+// One rotated letter with a halo: the letter drawn in the halo colour nudged
+// in eight directions, then in its own colour on top.
+fn draw_glyph(painter: &egui::Painter, g: &Glyph, shift: Vec2, fg: Color32, halo: Color32, size: f32) {
+    // egui rotates text about its top-left corner, so offset that corner to put the letter's centre on the curve.
+    let half = g.galley.size() / 2.0;
+    let (sin, cos) = g.angle.sin_cos();
+    let corner = g.centre + shift - Vec2::new(half.x * cos - half.y * sin, half.x * sin + half.y * cos);
+    let r = (size / 14.0).clamp(1.0, 2.0);
+    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7)] {
+        // Rust: TextShape::new(...).with_angle(..) is a builder: each call returns the modified shape.
+        let shape = egui::epaint::TextShape::new(corner + Vec2::new(dx * r, dy * r), g.galley.clone(), halo)
+            .with_override_text_color(halo)
+            .with_angle(g.angle);
+        painter.add(shape);
+    }
+    painter.add(egui::epaint::TextShape::new(corner, g.galley.clone(), fg).with_angle(g.angle));
 }
 
 // (text colour, halo colour) for a label.
 fn label_colors(mode: MapMode, water: bool, selected: bool) -> (Color32, Color32) {
     if selected {
-        return (Color32::from_rgb(255, 236, 140), Color32::from_black_alpha(220));
+        return (Color32::from_rgb(255, 236, 140), Color32::from_black_alpha(200));
     }
     match (mode, water) {
-        (MapMode::Terrain, false) => (Color32::from_rgb(250, 246, 236), Color32::from_black_alpha(200)),
-        (MapMode::Terrain, true) => (Color32::from_rgb(190, 216, 245), Color32::from_rgba_unmultiplied(5, 15, 40, 200)),
-        (MapMode::Political, false) => (Color32::from_rgb(78, 62, 40), Color32::from_rgba_unmultiplied(237, 225, 195, 220)),
-        (MapMode::Political, true) => (Color32::from_rgb(38, 80, 130), Color32::from_rgba_unmultiplied(168, 200, 224, 220)),
+        (MapMode::Terrain, false) => (Color32::from_rgb(250, 244, 228), Color32::from_black_alpha(120)),
+        (MapMode::Terrain, true) => (Color32::from_rgb(196, 220, 245), Color32::from_rgba_unmultiplied(5, 15, 40, 110)),
+        (MapMode::Political, false) => (Color32::from_rgb(70, 54, 34), Color32::from_rgba_unmultiplied(237, 225, 195, 170)),
+        (MapMode::Political, true) => (Color32::from_rgb(34, 74, 124), Color32::from_rgba_unmultiplied(168, 200, 224, 170)),
     }
 }
 
-/// "Vonpas Ocean" → "V O N P A S   O C E A N" (classic cartographic style).
-// Rust: iterator chain: split into words, upper-case each and join its letters with spaces, then join the words with three spaces.
-fn spaced_caps(s: &str) -> String {
-    // Space out each word's letters; three spaces between words.
-    s.split_whitespace()
-        .map(|word| word.to_uppercase().chars().map(String::from).collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("   ")
+// Faint lines every 15° of latitude and longitude, with the equator a little stronger.
+fn draw_graticule(painter: &egui::Painter, world: &World, xf: herds::ViewXf) {
+    let painter = painter.with_clip_rect(xf.rect);
+    let (w, h) = (world.grid.width as f32, world.grid.height as f32);
+    let faint = Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 90, 60, 45));
+    let equator = Stroke::new(1.2, Color32::from_rgba_unmultiplied(110, 90, 60, 80));
+    let top = xf.to_screen(0.0, 0.0).y.max(xf.rect.top());
+    let bottom = xf.to_screen(0.0, h).y.min(xf.rect.bottom());
+    // Meridians: one map-width period on screen, repeated across the view.
+    let period = w * xf.zoom;
+    for k in 0..24 {
+        let x0 = xf.to_screen(w * k as f32 / 24.0, 0.0).x;
+        // Rust: rem_euclid wraps the line's screen x into the window [left, left + period).
+        let mut x = xf.rect.left() + (x0 - xf.rect.left()).rem_euclid(period);
+        while x <= xf.rect.right() {
+            painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], faint);
+            x += period;
+        }
+    }
+    // Parallels from 75°N to 75°S.
+    for k in -5..=5 {
+        let lat = k as f32 * 15.0;
+        let y = xf.to_screen(0.0, (90.0 - lat) / 180.0 * h).y;
+        let stroke = if k == 0 { equator } else { faint };
+        painter.line_segment([egui::pos2(xf.rect.left(), y), egui::pos2(xf.rect.right(), y)], stroke);
+    }
 }
+
+// Rivers as lines that widen downstream. Small ones are skipped when zoomed out.
+fn draw_rivers(painter: &egui::Painter, world: &World, rivers: &[RiverPath], mode: MapMode, xf: herds::ViewXf) {
+    let painter = painter.with_clip_rect(xf.rect);
+    let w = world.grid.width as f32;
+    let thr = world.river_threshold;
+    // Width grows with the log of flow, and gently with zoom.
+    let zoom_k = (xf.zoom / 4.0).clamp(0.35, 3.0);
+    let political = mode == MapMode::Political;
+    let rgb = if political { render::POLITICAL_RIVER } else { render::TERRAIN_RIVER };
+    let width = |flow: f32| {
+        let base = 0.25 + 0.5 * (flow / thr).max(1.0).ln();
+        // The political map shows rivers thinner, like an atlas.
+        base * zoom_k * if political { 0.7 } else { 1.0 }
+    };
+    // Visible window in cell coordinates.
+    let half_w = xf.rect.width() / 2.0 / xf.zoom;
+    let half_h = xf.rect.height() / 2.0 / xf.zoom;
+    let (vx0, vx1) = (xf.cx - half_w, xf.cx + half_w);
+    let (vy0, vy1) = (xf.cy - half_h, xf.cy + half_h);
+    for r in rivers {
+        if width(r.max_flow) < 0.4 || r.bounds[3] < vy0 || r.bounds[1] > vy1 {
+            continue;
+        }
+        // Which wrapped copies of this river overlap the view.
+        let k0 = ((vx0 - r.bounds[2]) / w).ceil() as i32;
+        let k1 = ((vx1 - r.bounds[0]) / w).floor() as i32;
+        for k in k0..=k1 {
+            let dx = k as f32 * w;
+            // Draw as continuous polylines (joined smoothly), starting a new one only where the
+            // width has changed noticeably, so the river widens downstream in steps too small to see.
+            // Rust: a Vec of (screen point, width) pairs built with zip and map.
+            let pts: Vec<(Pos2, f32)> =
+                r.points.iter().zip(&r.flow).map(|(p, &f)| (xf.to_screen(p[0] + dx, p[1]), width(f))).collect();
+            let mut run: Vec<Pos2> = Vec::new();
+            let mut run_w = pts[0].1;
+            for (i, &(p, wd)) in pts.iter().enumerate() {
+                run.push(p);
+                let last = i + 1 == pts.len();
+                if last || (wd - run_w).abs() > 0.3 {
+                    stroke_run(&painter, &run, run_w, rgb);
+                    // The next run starts where this one ended, so there's no gap.
+                    run.clear();
+                    run.push(p);
+                    run_w = wd;
+                }
+            }
+        }
+    }
+}
+
+// One stretch of river of (roughly) constant width. Hairlines fade instead of flickering.
+fn stroke_run(painter: &egui::Painter, pts: &[Pos2], wd: f32, rgb: [u8; 3]) {
+    if pts.len() < 2 || wd < 0.4 {
+        return;
+    }
+    let alpha = (wd.min(1.0) * 230.0) as u8;
+    let color = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha);
+    // Rust: Shape::line takes ownership of a Vec of points; to_vec() copies our slice into one.
+    painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(wd.max(1.0), color)));
+}
+

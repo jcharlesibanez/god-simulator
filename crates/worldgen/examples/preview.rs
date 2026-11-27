@@ -36,15 +36,28 @@ fn main() {
     let rivers = (0..world.grid.len()).filter(|&i| world.is_river(i)).count();
     let lakes = world.features.iter().filter(|f| f.kind == worldgen::FeatureKind::Lake).count();
     println!("river cells {rivers}, lakes {lakes}");
-    // Render each map mode and write it as a PNG.
+    // Render each map mode, then write it (halved, for a whole-map view) and a full-detail crop as PNGs.
     for (mode, name) in [(MapMode::Terrain, "terrain"), (MapMode::Political, "political")] {
-        let px = render(&world, mode);
-        let path = out.join(format!("world_{seed}_{name}.png"));
-        // Rust: unwrap() is acceptable in a dev tool: if the file can't be created, crashing with the error is fine.
-        let f = std::fs::File::create(&path).unwrap();
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), world.grid.width as u32, world.grid.height as u32);
-        enc.set_color(png::ColorType::Rgba);
-        enc.write_header().unwrap().write_image_data(&px).unwrap();
-        println!("wrote {}", path.display());
+        let t = Instant::now();
+        let r = render(&world, mode);
+        println!("rendered {name} {}×{} in {:.2?}", r.width, r.height, t.elapsed());
+        let half = worldgen::render::downsample(&r.rgba, r.width, r.height);
+        write_png(&out.join(format!("world_{seed}_{name}.png")), r.width / 2, r.height / 2, &half);
+        // A 1024×640 crop from the middle of the map at full detail.
+        let (cw, ch) = (1024.min(r.width), 640.min(r.height));
+        let (x0, y0) = ((r.width - cw) / 2, (r.height - ch) / 2);
+        // Rust: flat_map turns each crop row (a slice of the full image) into its bytes, collected into one Vec.
+        let crop: Vec<u8> = (y0..y0 + ch).flat_map(|y| r.rgba[(y * r.width + x0) * 4..(y * r.width + x0 + cw) * 4].to_vec()).collect();
+        write_png(&out.join(format!("world_{seed}_{name}_detail.png")), cw, ch, &crop);
     }
+}
+
+// Writes RGBA bytes as a PNG file.
+fn write_png(path: &std::path::Path, w: usize, h: usize, rgba: &[u8]) {
+    // Rust: unwrap() is acceptable in a dev tool: if the file can't be created, crashing with the error is fine.
+    let f = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.write_header().unwrap().write_image_data(rgba).unwrap();
+    println!("wrote {}", path.display());
 }
