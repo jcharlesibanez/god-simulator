@@ -8,6 +8,7 @@ use worldgen::render::{self, MapMode};
 use worldgen::{World, WorldParams};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// What a left click/drag on the map does.
 pub enum Tool {
     Select,
     Raise,
@@ -24,12 +25,14 @@ pub struct View {
     pub needs_fit: bool,
 }
 
+// State of the New World dialog (seed kept as text so the field can be edited freely).
 pub struct NewWorldDialog {
     pub open: bool,
     pub params: WorldParams,
     pub seed_text: String,
 }
 
+// State of the Save/Load dialog; confirm_overwrite holds a name awaiting "overwrite?" confirmation.
 pub struct FilesDialog {
     pub open: bool,
     pub save_name: String,
@@ -40,15 +43,18 @@ pub struct FilesDialog {
 /// updates while brushing.
 #[derive(Default)]
 pub struct Layers {
+    // Uploaded texture and CPU pixels per mode, and modes needing a full re-render.
     pub tex: HashMap<MapMode, TextureHandle>,
     pub pixels: HashMap<MapMode, Vec<u8>>,
     pub stale: HashSet<MapMode>,
+    // Selection highlight texture and the (feature, version) it was drawn for.
     pub selection_tex: Option<TextureHandle>,
     pub selection_key: Option<(u32, u64)>,
     /// Bumped whenever the world's derived data changes wholesale.
     pub version: u64,
 }
 
+// Map textures: smooth filtering, and Repeat wrapping so the map tiles east-west.
 pub const MAP_TEX: TextureOptions = TextureOptions {
     magnification: egui::TextureFilter::Linear,
     minification: egui::TextureFilter::Linear,
@@ -56,6 +62,7 @@ pub const MAP_TEX: TextureOptions = TextureOptions {
     mipmap_mode: None,
 };
 
+// Selection overlay: crisp pixels when zoomed in.
 const OVERLAY_TEX: TextureOptions = TextureOptions {
     magnification: egui::TextureFilter::Nearest,
     minification: egui::TextureFilter::Linear,
@@ -64,6 +71,7 @@ const OVERLAY_TEX: TextureOptions = TextureOptions {
 };
 
 impl Layers {
+    // Mark both map modes for full re-render and invalidate the selection overlay.
     pub fn invalidate_all(&mut self) {
         self.stale.insert(MapMode::Terrain);
         self.stale.insert(MapMode::Political);
@@ -72,16 +80,19 @@ impl Layers {
 
     /// Makes sure `mode`'s texture exists and is current; returns its id.
     pub fn texture(&mut self, ctx: &egui::Context, world: &World, mode: MapMode) -> egui::TextureId {
+        // Re-render if marked stale or never created.
         if self.stale.remove(&mode) || !self.tex.contains_key(&mode) {
             let px = render::render(world, mode);
             let img = ColorImage::from_rgba_unmultiplied([world.grid.width, world.grid.height], &px);
             match self.tex.get_mut(&mode) {
+                // Reuse the existing GPU texture if there is one, otherwise create it.
                 Some(t) => t.set(img, MAP_TEX),
                 None => {
                     let name = format!("map-{mode:?}");
                     self.tex.insert(mode, ctx.load_texture(name, img, MAP_TEX));
                 }
             }
+            // Keep the pixels for cheap partial updates later.
             self.pixels.insert(mode, px);
         }
         self.tex[&mode].id()
@@ -91,10 +102,12 @@ impl Layers {
     /// modes are re-rendered in full when next shown.
     pub fn update_rows(&mut self, world: &World, mode: MapMode, y0: usize, y1: usize) {
         for m in [MapMode::Terrain, MapMode::Political] {
+            // Inactive modes just get flagged for a full redraw later.
             if m != mode {
                 self.stale.insert(m);
             }
         }
+        // A full re-render is already pending, so a partial update is pointless.
         if self.stale.contains(&mode) {
             return;
         }
@@ -106,6 +119,7 @@ impl Layers {
         if y0 >= y1 {
             return;
         }
+        // Re-render just the affected rows and upload only that strip to the GPU.
         render::render_rows(world, mode, y0, y1, px);
         let img = ColorImage::from_rgba_unmultiplied([w, y1 - y0], &px[y0 * w * 4..y1 * w * 4]);
         tex.set_partial([0, y0], img, MAP_TEX);
@@ -114,7 +128,9 @@ impl Layers {
     /// Highlight overlay for the selected feature.
     pub fn selection(&mut self, ctx: &egui::Context, world: &World, sel: u32) -> egui::TextureId {
         let key = (sel, self.version);
+        // Rebuild only when the selection or the world changed.
         if self.selection_key != Some(key) || self.selection_tex.is_none() {
+            // Start fully transparent.
             let mut px = vec![0u8; world.grid.len() * 4];
             let g = world.grid;
             for i in 0..g.len() {
@@ -138,6 +154,7 @@ impl Layers {
 }
 
 #[derive(Resource)]
+// All game state, stored as a Bevy resource.
 pub struct Game {
     pub world: Option<World>,
     pub mode: MapMode,
@@ -150,20 +167,24 @@ pub struct Game {
     /// Metres per second at the brush centre.
     pub brush_strength: f32,
     pub new_world: NewWorldDialog,
+    // A world being generated in the background.
     pub gen_job: Option<Job<World>>,
     /// (edit generation it was started from, job)
     pub recompute_job: Option<(u64, Job<World>)>,
+    // Terrain changed and climate/rivers/features need recomputing; brushing = mouse held with a brush tool.
     pub derived_dirty: bool,
     pub brushing: bool,
     pub files: FilesDialog,
     pub atlas_open: bool,
     pub atlas_filter: String,
+    // Brief message and when it was shown; hovered cell; a cell to centre the view on next frame.
     pub toast: Option<(String, f64)>,
     pub hover: Option<usize>,
     pub center_on: Option<(u32, u32)>,
     pub help_open: bool,
 }
 
+// A new seed from the current time.
 pub fn random_seed() -> u64 {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -176,6 +197,7 @@ pub fn random_seed() -> u64 {
 
 impl Default for Game {
     fn default() -> Self {
+        // Start with a random seed and default settings, in Select mode, terrain view.
         let params = WorldParams { seed: random_seed(), ..Default::default() };
         Game {
             world: None,
@@ -208,12 +230,14 @@ impl Default for Game {
 }
 
 impl Game {
+    // Generate a world on a background thread.
     pub fn start_generation(&mut self, params: WorldParams) {
         self.gen_job = Some(Job::spawn(move |progress| {
             worldgen::generate_with_progress(&params, progress)
         }));
     }
 
+    // Install a new world and reset everything tied to the old one.
     pub fn set_world(&mut self, world: World) {
         self.files.save_name = default_save_name(&world);
         self.world = Some(world);
@@ -224,10 +248,12 @@ impl Game {
         self.view.needs_fit = true;
     }
 
+    // Show a short message.
     pub fn toast(&mut self, msg: impl Into<String>, now: f64) {
         self.toast = Some((msg.into(), now));
     }
 
+    // Select a feature and preload its name into the rename box.
     pub fn select(&mut self, id: Option<u32>) {
         self.selection = id;
         if let (Some(id), Some(w)) = (id, &self.world) {

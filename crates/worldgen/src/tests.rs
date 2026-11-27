@@ -1,11 +1,13 @@
 use super::*;
 
+// Small worlds keep the tests fast.
 fn small(seed: u64) -> WorldParams {
     WorldParams { seed, size: WorldSize::Small, ..Default::default() }
 }
 
 #[test]
 fn deterministic() {
+    // Same seed twice must match exactly; a different seed must differ.
     let a = generate(&small(42));
     let b = generate(&small(42));
     assert_eq!(a.content_hash(), b.content_hash());
@@ -18,6 +20,7 @@ fn sea_fraction_matches_target() {
     for (seed, frac) in [(1, 0.66f32), (2, 0.4), (3, 0.85)] {
         let w = generate(&WorldParams { ocean_fraction: frac, ..small(seed) });
         let g = w.grid;
+        // Measure the area-weighted share of the planet below sea level.
         let (mut sea, mut total) = (0.0, 0.0);
         for i in 0..g.len() {
             let wt = g.weight(g.xy(i).1);
@@ -40,6 +43,7 @@ fn rivers_flow_downhill_to_water() {
             continue;
         }
         let d = w.downstream[i];
+        // Every land cell must drain somewhere, and never uphill.
         assert_ne!(d, hydrology::NO_CELL, "land cell {i} has no outlet");
         let d = d as usize;
         assert!(
@@ -53,6 +57,7 @@ fn rivers_flow_downhill_to_water() {
     }
     assert!(rivers > 50, "expected some rivers, got {rivers}");
     // Spot-check full paths.
+    // Follow the downstream chain from every 997th cell; it must hit the sea without looping.
     for start in (0..w.grid.len()).step_by(997) {
         let mut c = start;
         let mut steps = 0;
@@ -71,6 +76,7 @@ fn seam_is_continuous() {
     let (mut seam, mut interior) = (0.0f64, 0.0f64);
     for y in 0..g.height {
         let e = |x| w.elevation[g.idx(x, y)] as f64;
+        // Compare the jump across the wrap seam with a jump in the middle of the map.
         seam += (e(0) - e(g.width - 1)).abs();
         interior += (e(g.width / 2) - e(g.width / 2 - 1)).abs();
     }
@@ -84,6 +90,7 @@ fn every_cell_has_one_feature_of_matching_type() {
         let f = w.feature_at(i).expect("cell without feature");
         assert_eq!(f.kind.is_water(), w.is_water(i));
     }
+    // Feature cell counts must add up to the whole map, and names must be unique.
     let total: u32 = w.features.iter().map(|f| f.cells).sum();
     assert_eq!(total as usize, w.grid.len());
     assert!(w.features.iter().any(|f| f.kind == FeatureKind::Ocean));
@@ -104,6 +111,7 @@ fn names_survive_recompute_and_edits() {
 
     // Raise a new island somewhere in the ocean, away from the anchors.
     let g = w.grid;
+    // Find a deep-ocean cell at least 30 cells from both named features' anchors.
     let deep = (0..g.len())
         .filter(|&i| w.elevation[i] < -2000.0)
         .find(|&i| {
@@ -115,11 +123,13 @@ fn names_survive_recompute_and_edits() {
         })
         .unwrap();
     let (x, y) = g.xy(deep);
+    // Brush it up 10 times to make an island, then recompute.
     for _ in 0..10 {
         w.apply_brush(x as f32, y as f32, 5.0, 1500.0);
     }
     w.recompute_derived();
 
+    // Name of the feature now at a given anchor cell.
     let at = |w: &World, a: (u32, u32)| w.feature_at(g.idx(a.0 as usize, a.1 as usize)).unwrap().name.clone();
     assert_eq!(at(&w, ocean_anchor), "Sea of Tranquility");
     assert_eq!(at(&w, cont_anchor), "Pangaea");
@@ -135,6 +145,7 @@ fn save_roundtrip() {
     assert_eq!(back.content_hash(), w.content_hash());
     assert_eq!(back.features[0].name, "Testing Ocean");
     assert!(back.features[0].custom_name);
+    // Garbage input must be rejected, not crash.
     assert!(matches!(save::from_bytes(b"nope"), Err(save::SaveError::NotASave)));
 }
 
@@ -142,5 +153,6 @@ fn save_roundtrip() {
 fn biomes_are_varied() {
     let w = generate(&WorldParams { size: WorldSize::Medium, ..small(1) });
     let kinds: std::collections::HashSet<_> = w.biome.iter().copied().collect();
+    // A Medium Earth-like world should show most biomes.
     assert!(kinds.len() >= 11, "only {} biomes: {kinds:?}", kinds.len());
 }

@@ -22,6 +22,7 @@ pub enum Biome {
 }
 
 impl Biome {
+    // Every biome, for legends and iteration.
     pub const ALL: [Biome; 15] = [
         Biome::Ocean,
         Biome::SeaIce,
@@ -40,6 +41,7 @@ impl Biome {
         Biome::Alpine,
     ];
 
+    // Display name.
     pub fn name(self) -> &'static str {
         match self {
             Biome::Ocean => "Ocean",
@@ -67,24 +69,31 @@ impl Biome {
 
 /// `t` in °C, `m` in [0, 1], `e` in metres.
 pub fn classify(t: f32, m: f32, e: f32, lake: bool) -> Biome {
+    // Lakes override everything else.
     if lake {
         return Biome::Lake;
     }
+    // Sea cells: frozen over if cold enough.
     if e <= 0.0 {
         return if t < -9.0 { Biome::SeaIce } else { Biome::Ocean };
     }
+    // Permanently frozen land.
     if t < -12.0 {
         return Biome::IceCap;
     }
+    // High mountains (or cold, fairly high ones) are alpine regardless of rainfall.
     if e > 3200.0 || (e > 2200.0 && t < 2.0) {
         return Biome::Alpine;
     }
+    // Cold: tundra.
     if t < -1.0 {
         return Biome::Tundra;
     }
+    // Cool: boreal forest where wet enough, tundra where dry.
     if t < 6.0 {
         return if m < 0.22 { Biome::Tundra } else { Biome::Taiga };
     }
+    // Temperate: moisture bands from desert to rainforest.
     if t < 19.0 {
         return match m {
             m if m < 0.14 => Biome::Desert,
@@ -94,6 +103,7 @@ pub fn classify(t: f32, m: f32, e: f32, lake: bool) -> Biome {
             _ => Biome::TemperateRainforest,
         };
     }
+    // Tropical (19 °C and up): moisture bands from desert to rainforest.
     match m {
         m if m < 0.18 => Biome::Desert,
         m if m < 0.42 => Biome::Savanna,

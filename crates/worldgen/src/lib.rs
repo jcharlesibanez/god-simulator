@@ -15,12 +15,14 @@ pub mod rng;
 pub mod save;
 pub mod terrain;
 
+// Re-export the types callers use most so they can write `worldgen::Biome` etc.
 pub use biome::Biome;
 pub use features::{Feature, FeatureKind, NO_FEATURE};
 pub use grid::Grid;
 
 use serde::{Deserialize, Serialize};
 
+// Map resolution presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorldSize {
     Small,
@@ -29,8 +31,10 @@ pub enum WorldSize {
 }
 
 impl WorldSize {
+    // Every size, in order, for UI pickers.
     pub const ALL: [WorldSize; 3] = [WorldSize::Small, WorldSize::Medium, WorldSize::Large];
 
+    // Grid (width, height) in cells; always 2:1 because the map spans 360° × 180°.
     pub fn dims(self) -> (usize, usize) {
         match self {
             WorldSize::Small => (512, 256),
@@ -39,6 +43,7 @@ impl WorldSize {
         }
     }
 
+    // Human-readable name for menus.
     pub fn label(self) -> &'static str {
         match self {
             WorldSize::Small => "Small (512×256)",
@@ -48,12 +53,14 @@ impl WorldSize {
     }
 }
 
+// Everything needed to regenerate a world from scratch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorldParams {
     pub seed: u64,
     pub size: WorldSize,
     /// Fraction of the surface (by area) below sea level.
     pub ocean_fraction: f32,
+    // Number of tectonic plates.
     pub plates: u32,
     /// How many plates carry continental crust.
     pub continents: u32,
@@ -63,6 +70,7 @@ pub struct WorldParams {
 
 impl Default for WorldParams {
     fn default() -> Self {
+        // Roughly Earth-like defaults.
         WorldParams {
             seed: 1,
             size: WorldSize::Medium,
@@ -74,25 +82,36 @@ impl Default for WorldParams {
     }
 }
 
+// A generated planet. Every Vec below has one entry per grid cell unless noted.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct World {
     pub params: WorldParams,
     pub grid: Grid,
+    // The tectonic plates (one entry per plate, not per cell).
     pub plates: Vec<terrain::Plate>,
+    // Which plate each cell belongs to.
     pub plate_of: Vec<u16>,
     /// Metres relative to sea level. The only field edited directly by the
     /// player; everything below is derived from it.
     pub elevation: Vec<f32>,
+    // Mean temperature in °C.
     pub temperature: Vec<f32>,
+    // Wetness in [0, 1].
     pub moisture: Vec<f32>,
     /// Elevation with depressions filled (lake surface level for lakes).
     pub surface: Vec<f32>,
+    // Index of the cell water flows into (hydrology::NO_CELL for sinks like the sea).
     pub downstream: Vec<u32>,
+    // Accumulated water flow through each cell.
     pub flow: Vec<f32>,
+    // True where the cell is covered by a lake.
     pub lake: Vec<bool>,
     pub biome: Vec<Biome>,
+    // Minimum flow for a cell to count as a river (scales with map size).
     pub river_threshold: f32,
+    // Index into `features` for each cell (NO_FEATURE if none).
     pub feature_of: Vec<u32>,
+    // Named geographic features: oceans, seas, lakes, continents, islands (one entry per feature).
     pub features: Vec<Feature>,
     /// Bumped on every edit; lets background recomputes detect stale input.
     pub edit_generation: u64,
@@ -110,6 +129,7 @@ pub const STAGES: [&str; 6] = [
     "Charting & naming",
 ];
 
+// Generate a world without progress reporting.
 pub fn generate(params: &WorldParams) -> World {
     generate_with_progress(params, &mut |_, _| {})
 }
@@ -123,13 +143,16 @@ pub fn generate_with_progress(
     let grid = Grid::new(w, h);
     let seed = params.seed;
 
+    // Step 1: scatter plates and assign every cell to one.
     progress(STAGES[0], 0.0);
     let plates = terrain::make_plates(seed, params.plates as usize, params.continents as usize);
     let plate_of = terrain::assign_plates(&grid, seed, &plates);
 
+    // Step 2: build elevation from plate type, plate collisions and noise.
     progress(STAGES[1], 0.15);
     let elevation = terrain::elevation(&grid, seed, &plate_of, &plates, params.ocean_fraction);
 
+    // Assemble the world with placeholder derived fields; derive() fills them in.
     let n = grid.len();
     let mut world = World {
         params: params.clone(),
@@ -150,12 +173,14 @@ pub fn generate_with_progress(
         edit_generation: 0,
         recompute_count: 0,
     };
+    // Steps 3–6: climate, rivers, biomes, features (fresh names, nothing to keep).
     world.derive(progress, false);
     progress("Done", 1.0);
     world
 }
 
 impl World {
+    // Sea (at or below sea level) or lake.
     #[inline]
     pub fn is_water(&self, i: usize) -> bool {
         self.elevation[i] <= 0.0 || self.lake[i]
@@ -167,7 +192,9 @@ impl World {
         !self.is_water(i) && self.flow[i] >= self.river_threshold && self.biome[i] != Biome::IceCap
     }
 
+    // The named feature a cell belongs to, if any.
     pub fn feature_at(&self, i: usize) -> Option<&Feature> {
+        // `?` returns None for an out-of-range cell; `get` returns None for NO_FEATURE.
         self.features.get(*self.feature_of.get(i)? as usize)
     }
 
@@ -175,6 +202,7 @@ impl World {
         if let Some(f) = self.features.get_mut(feature as usize) {
             let name = name.into();
             let name = name.trim();
+            // Ignore blank names; otherwise store it and mark it as player-chosen so recomputes keep it.
             if !name.is_empty() {
                 f.name = name.to_string();
                 f.custom_name = true;
@@ -187,22 +215,28 @@ impl World {
     /// [`World::recompute_derived`] is called.
     pub fn apply_brush(&mut self, cx: f32, cy: f32, radius: f32, delta_m: f32) {
         let g = self.grid;
+        // Keep the radius at least half a cell so the brush always touches something.
         let r = radius.max(0.5);
+        // Bounding box of the brush; rows are clamped to the map, columns are wrapped later.
         let y0 = (cy - r).floor().max(0.0) as isize;
         let y1 = (cy + r).ceil().min(g.height as f32 - 1.0) as isize;
         let x0 = (cx - r).floor() as isize;
         let x1 = (cx + r).ceil() as isize;
         for y in y0..=y1 {
             for xr in x0..=x1 {
+                // Offset from the brush centre to this cell's centre.
                 let dx = xr as f32 + 0.5 - cx;
                 let dy = y as f32 + 0.5 - cy;
+                // Squared distance as a fraction of the radius (1.0 = edge of the brush).
                 let d2 = (dx * dx + dy * dy) / (r * r);
                 if d2 >= 1.0 {
                     continue;
                 }
+                // Smooth falloff: full strength at the centre, zero at the rim.
                 let fall = (1.0 - d2) * (1.0 - d2);
                 let i = g.idx(g.wrap_x(xr), y as usize);
                 let e = &mut self.elevation[i];
+                // Apply the change, clamped to a plausible range.
                 *e = (*e + delta_m * fall).clamp(-9000.0, 9000.0);
                 // Never leave a cell at exactly 0 (ambiguous land/sea).
                 if e.abs() < 0.5 {
@@ -210,6 +244,7 @@ impl World {
                 }
             }
         }
+        // Mark the world as edited so in-flight recomputes know they're out of date.
         self.edit_generation += 1;
     }
 
@@ -220,14 +255,17 @@ impl World {
         self.derive(&mut |_, _| {}, true);
     }
 
+    // Rebuild everything that depends on elevation.
     fn derive(&mut self, progress: &mut dyn FnMut(&str, f32), keep_names: bool) {
         let g = self.grid;
         let seed = self.params.seed;
+        // Climate: temperature from latitude and altitude, then moisture carried by wind.
         progress(STAGES[2], 0.35);
         self.temperature =
             climate::temperature(&g, seed, &self.elevation, self.params.temperature_offset);
         self.moisture = climate::moisture(&g, seed, &self.elevation, &self.temperature);
 
+        // Hydrology: fill basins into lakes, route water downhill, accumulate flow.
         progress(STAGES[3], 0.55);
         let hydro = hydrology::compute(&g, &self.elevation, &self.moisture);
         self.surface = hydro.surface;
@@ -241,6 +279,7 @@ impl World {
             }
         }
 
+        // Biomes: classify every cell from its temperature, moisture and elevation.
         progress(STAGES[4], 0.75);
         self.biome = (0..g.len())
             .map(|i| {
@@ -253,9 +292,11 @@ impl World {
             })
             .collect();
 
+        // Features: find connected bodies of water and land and name them.
         progress(STAGES[5], 0.85);
         let water: Vec<bool> = (0..g.len()).map(|i| self.is_water(i)).collect();
         let mut fm = features::detect(&g, seed, &water);
+        // After an edit, carry old names over to the new features that overlap them.
         if keep_names && !self.features.is_empty() {
             features::inherit_names(
                 &mut fm,
@@ -271,13 +312,16 @@ impl World {
 
     /// FNV-1a hash over the generated content, for determinism checks.
     pub fn content_hash(&self) -> u64 {
+        // FNV-1a offset basis.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        // Fold each byte in: xor, then multiply by the FNV prime.
         let mut eat = |b: &[u8]| {
             for &x in b {
                 h ^= x as u64;
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
         };
+        // Hash the fields that capture the whole pipeline's output.
         for v in &self.elevation {
             eat(&v.to_le_bytes());
         }
@@ -298,6 +342,7 @@ impl World {
         let g = self.grid;
         let mut water = 0.0;
         let mut total = 0.0;
+        // Weight each cell by its true area so polar rows don't count extra.
         for i in 0..g.len() {
             let w = g.weight(g.xy(i).1);
             total += w;

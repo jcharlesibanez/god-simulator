@@ -6,6 +6,7 @@ use bevy_egui::egui::{self, Color32, RichText};
 use worldgen::render::MapMode;
 use worldgen::{FeatureKind, WorldSize};
 
+// Top toolbar: menus, map-mode toggle, tool picker, brush settings, help.
 pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
     egui::Panel::top("top_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -18,6 +19,7 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
             if ui.button("Save / Load…").clicked() {
                 game.files.open = true;
             }
+            // Atlas only makes sense once a world exists.
             if ui.add_enabled(has_world, egui::Button::new("Atlas")).clicked() {
                 game.atlas_open = !game.atlas_open;
             }
@@ -32,6 +34,7 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
             ui.selectable_value(&mut game.tool, Tool::Select, "Select (Q)");
             ui.selectable_value(&mut game.tool, Tool::Raise, "Raise land (E)");
             ui.selectable_value(&mut game.tool, Tool::Lower, "Lower land (R)");
+            // Brush settings only appear for the brush tools; strength uses a log slider for its wide range.
             if game.tool != Tool::Select {
                 ui.add(egui::Slider::new(&mut game.brush_radius, 1.0..=40.0).text("radius"));
                 ui.add(
@@ -41,6 +44,7 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Help button pinned to the right edge.
                 if ui.button("?").on_hover_text("Controls").clicked() {
                     game.help_open = !game.help_open;
                 }
@@ -49,6 +53,7 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
     });
 }
 
+// Bottom bar: details about the hovered cell, plus seed and map size.
 pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
     egui::Panel::bottom("status").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -60,6 +65,7 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
                 let g = w.grid;
                 let (x, y) = g.xy(i);
                 let lat = g.lat_deg(y);
+                // Coordinates as e.g. "12.3°N 45.6°W".
                 let lon = g.lon(x).to_degrees();
                 ui.label(format!(
                     "{:.1}°{} {:.1}°{}",
@@ -70,6 +76,7 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
                 ));
                 ui.separator();
                 let e = w.elevation[i];
+                // Lake depth is surface minus floor; sea depth is just negative elevation.
                 if w.lake[i] {
                     ui.label(format!("Lake, depth {:.0} m", w.surface[i] - e));
                 } else if e <= 0.0 {
@@ -85,6 +92,7 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
                     ui.label("· river");
                 }
                 ui.separator();
+                // Name and kind of the feature under the cursor.
                 if let Some(f) = w.feature_at(i) {
                     ui.label(RichText::new(&f.name).strong());
                     ui.label(format!("({})", f.kind.label().to_lowercase()));
@@ -108,11 +116,14 @@ pub fn selection_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
     let (Some(sel), Some(world)) = (game.selection, game.world.as_ref()) else {
         return;
     };
+    // Selection may point at a feature that no longer exists after a recompute.
     let Some(f) = world.features.get(sel as usize).cloned() else {
         game.selection = None;
         return;
     };
+    // Renaming is disabled mid-recompute, because the result would overwrite the new name.
     let busy = game.recompute_job.is_some() || game.derived_dirty;
+    // Actions are collected here and applied after the panel closure, to avoid borrowing `game` twice.
     let mut rename: Option<String> = None;
     let mut close = false;
     egui::Panel::right("selection").resizable(false).default_size(260.0).show(ui, |ui| {
@@ -137,12 +148,14 @@ pub fn selection_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
             !busy,
             egui::TextEdit::singleline(&mut game.rename_buf).hint_text("New name"),
         );
+        // Pressing Enter in the text box also applies.
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             let apply = ui.add_enabled(!busy, egui::Button::new("Apply")).clicked();
             if (apply || enter) && !game.rename_buf.trim().is_empty() {
                 rename = Some(game.rename_buf.clone());
             }
+            // Revert restores the current name in the box.
             if ui.button("Revert").clicked() {
                 game.rename_buf = f.name.clone();
             }
@@ -166,6 +179,7 @@ pub fn selection_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
     }
 }
 
+// Atlas: a filterable list of every named feature, grouped by kind.
 pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
     if !game.atlas_open {
         return;
@@ -182,6 +196,7 @@ pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
                 ui.text_edit_singleline(&mut game.atlas_filter);
             });
             ui.separator();
+            // Case-insensitive search.
             let filter = game.atlas_filter.to_lowercase();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for kind in [
@@ -191,6 +206,7 @@ pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
                     FeatureKind::Island,
                     FeatureKind::Lake,
                 ] {
+                    // Features of this kind, skipping specks under 4 cells, matching the filter, biggest first.
                     let mut items: Vec<_> = world
                         .features
                         .iter()
@@ -201,6 +217,7 @@ pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
                         continue;
                     }
                     items.sort_by(|a, b| b.cells.cmp(&a.cells));
+                    // One collapsible section per kind; continents and oceans start expanded.
                     egui::CollapsingHeader::new(format!("{}s ({})", kind.label(), items.len()))
                         .default_open(matches!(kind, FeatureKind::Continent | FeatureKind::Ocean))
                         .show(ui, |ui| {
@@ -219,6 +236,7 @@ pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
             });
         });
     game.atlas_open = open;
+    // Clicking an entry selects it and centres the map on it.
     if let Some(id) = pick {
         let anchor = game.world.as_ref().unwrap().features[id as usize].anchor;
         game.select(Some(id));
@@ -226,6 +244,7 @@ pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
     }
 }
 
+// Dialog for choosing generation parameters.
 pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
     if !game.new_world.open {
         return;
@@ -260,6 +279,7 @@ pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
                 ui.end_row();
 
                 ui.label("Ocean coverage");
+                // Show ocean coverage as a percentage.
                 let mut pct = d.params.ocean_fraction * 100.0;
                 ui.add(egui::Slider::new(&mut pct, 10.0..=95.0).suffix(" %"));
                 d.params.ocean_fraction = pct / 100.0;
@@ -270,6 +290,7 @@ pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
                 ui.end_row();
 
                 ui.label("Continental plates");
+                // Can't have more continental plates than plates.
                 let max = d.params.plates;
                 ui.add(egui::Slider::new(&mut d.params.continents, 1..=max));
                 ui.end_row();
@@ -288,6 +309,7 @@ pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
                     go = true;
                 }
                 if ui.button("Reset to defaults").clicked() {
+                    // Reset everything except the seed.
                     let seed = d.params.seed;
                     d.params = worldgen::WorldParams { seed, ..Default::default() };
                 }
@@ -301,6 +323,7 @@ pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
             })
         });
         d.params.seed = seed;
+        // The plate slider may have dropped below the continent count; fix it before generating.
         d.params.continents = d.params.continents.min(d.params.plates);
         let params = d.params.clone();
         game.new_world.open = false;
@@ -310,11 +333,13 @@ pub fn new_world_dialog(ctx: &egui::Context, game: &mut Game) {
     }
 }
 
+// Save/Load dialog.
 pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
     if !game.files.open {
         return;
     }
     let mut open = true;
+    // Actions to run after the window closure.
     let mut save_to: Option<std::path::PathBuf> = None;
     let mut load_from: Option<std::path::PathBuf> = None;
     egui::Window::new("Save / Load")
@@ -329,6 +354,7 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
                     ui.text_edit_singleline(&mut game.files.save_name);
                     if ui.button("Save").clicked() {
                         let path = saves::path_for(&game.files.save_name);
+                        // Overwriting needs a second click on Save with the same name.
                         if path.exists()
                             && game.files.confirm_overwrite.as_deref() != Some(&*game.files.save_name)
                         {
@@ -349,6 +375,7 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
                 ui.separator();
             }
             ui.heading("Load");
+            // Existing saves, newest first.
             let list = saves::list();
             if list.is_empty() {
                 ui.label(RichText::new("No saves yet.").weak());
@@ -377,6 +404,7 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
     game.files.open = open;
 
     if let Some(path) = save_to {
+        // Don't save half-updated data.
         if game.recompute_job.is_some() || game.derived_dirty {
             game.toast("Wait for the map to finish updating, then save.", now);
         } else if let Some(w) = &game.world {
@@ -390,6 +418,7 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
             }
         }
     }
+    // Load replaces the current world.
     if let Some(path) = load_from {
         match worldgen::save::load_file(&path) {
             Ok(w) => {
@@ -403,8 +432,10 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
     }
 }
 
+// Centred progress bar while a world generates.
 pub fn progress_overlay(ctx: &egui::Context, game: &Game) {
     let Some(job) = &game.gen_job else { return };
+    // Latest stage and fraction from the worker; the window repaints continuously below.
     let (stage, frac) = job.progress();
     egui::Window::new("Creating world")
         .collapsible(false)
@@ -423,6 +454,7 @@ pub fn progress_overlay(ctx: &egui::Context, game: &Game) {
     ctx.request_repaint();
 }
 
+// Controls reference.
 pub fn help_window(ctx: &egui::Context, game: &mut Game) {
     let mut open = game.help_open;
     egui::Window::new("Controls").open(&mut open).resizable(false).show(ctx, |ui| {
@@ -447,6 +479,7 @@ pub fn help_window(ctx: &egui::Context, game: &mut Game) {
 
 pub fn toast(ctx: &egui::Context, game: &mut Game, now: f64) {
     if let Some((msg, t)) = &game.toast {
+        // Toasts disappear after 3 seconds.
         if now - t > 3.0 {
             game.toast = None;
             return;
@@ -462,6 +495,7 @@ pub fn toast(ctx: &egui::Context, game: &mut Game, now: f64) {
     }
 }
 
+// Global keyboard shortcuts (ignored while typing in a text field).
 pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
     if ctx.egui_wants_keyboard_input() {
         return;
@@ -488,6 +522,7 @@ pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
     });
 }
 
+// Blue for water features, sand for land.
 fn kind_color(k: FeatureKind) -> Color32 {
     if k.is_water() {
         Color32::from_rgb(120, 170, 230)
@@ -496,10 +531,12 @@ fn kind_color(k: FeatureKind) -> Color32 {
     }
 }
 
+// Format a number with thousands separators, e.g. 1234567 → "1,234,567".
 fn thousands(v: f64) -> String {
     let s = format!("{:.0}", v);
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
+        // Insert a comma before every group of three digits from the right.
         if i > 0 && (s.len() - i) % 3 == 0 {
             out.push(',');
         }

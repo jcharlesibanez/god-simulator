@@ -7,6 +7,7 @@ use worldgen::{WorldParams, WorldSize};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Command-line args: seed (default 1), size (default medium), output folder (default current).
     let seed = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
     let size = match args.get(2).map(String::as_str) {
         Some("small") => WorldSize::Small,
@@ -14,18 +15,22 @@ fn main() {
         _ => WorldSize::Medium,
     };
     let out = std::path::PathBuf::from(args.get(3).cloned().unwrap_or_else(|| ".".into()));
+    // Generate and time it.
     let t = Instant::now();
     let world = worldgen::generate(&WorldParams { seed, size, ..Default::default() });
     println!("generated seed {seed} {:?} in {:.2?}", size, t.elapsed());
     println!("water fraction {:.3}, {} features", world.water_fraction(), world.features.len());
+    // List the 14 largest features (ignoring tiny ones).
     let mut fs: Vec<_> = world.features.iter().filter(|f| f.cells > 200).collect();
     fs.sort_by_key(|f| std::cmp::Reverse(f.cells));
     for f in fs.iter().take(14) {
         println!("  {:9} {:24} {:>12.0} km²", f.kind.label(), f.name, f.area_km2);
     }
+    // Count river cells and lakes as a quick sanity check.
     let rivers = (0..world.grid.len()).filter(|&i| world.is_river(i)).count();
     let lakes = world.features.iter().filter(|f| f.kind == worldgen::FeatureKind::Lake).count();
     println!("river cells {rivers}, lakes {lakes}");
+    // Render each map mode and write it as a PNG.
     for (mode, name) in [(MapMode::Terrain, "terrain"), (MapMode::Political, "political")] {
         let px = render(&world, mode);
         let path = out.join(format!("world_{seed}_{name}.png"));

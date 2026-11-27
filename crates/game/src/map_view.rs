@@ -8,13 +8,16 @@ use bevy_egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, 
 use worldgen::render::MapMode;
 use worldgen::{FeatureKind, World};
 
+// Most screen points per cell when zoomed in.
 const MAX_ZOOM: f32 = 40.0;
 
 pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
+    // Claim all available space as one clickable, draggable canvas with a dark background.
     let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = resp.rect;
     painter.rect_filled(rect, 0.0, Color32::from_rgb(12, 16, 24));
 
+    // Nothing more to draw until a world exists.
     let Some(world) = game.world.as_mut() else {
         return;
     };
@@ -22,6 +25,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     let view = &mut game.view;
 
     // --- Fit / clamp zoom so the map always fills the viewport vertically ---
+    // Can't zoom out past the map's full height.
     let min_zoom = rect.height() / h;
     if view.needs_fit {
         view.zoom = min_zoom;
@@ -29,6 +33,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         view.cy = h / 2.0;
         view.needs_fit = false;
     }
+    // Jump to a requested cell (e.g. from the atlas) and zoom in a bit.
     if let Some((x, y)) = game.center_on.take() {
         view.cx = x as f32 + 0.5;
         view.cy = y as f32 + 0.5;
@@ -39,6 +44,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     let ctx = ui.ctx().clone();
     let pointer = resp.hover_pos();
     if let Some(p) = pointer {
+        // Scroll to zoom, keeping the point under the cursor fixed.
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
             let before = screen_to_world(view.cx, view.cy, view.zoom, rect, p);
@@ -47,6 +53,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             view.cy = before.y - (p.y - rect.center().y) / view.zoom;
         }
     }
+    // Right/middle drag always pans; left drag pans only in Select mode.
     let pan_drag = resp.dragged_by(egui::PointerButton::Secondary)
         || resp.dragged_by(egui::PointerButton::Middle)
         || (game.tool == Tool::Select && resp.dragged_by(egui::PointerButton::Primary));
@@ -55,6 +62,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         view.cx -= d.x / view.zoom;
         view.cy -= d.y / view.zoom;
     }
+    // Keyboard panning (unless typing in a text box); constant speed on screen at any zoom.
     if !ctx.egui_wants_keyboard_input() {
         let speed = 600.0 * dt / view.zoom;
         ui.input(|i| {
@@ -72,12 +80,14 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             }
         });
     }
+    // Keep the zoom in range, wrap x, and stop y at the poles.
     view.zoom = view.zoom.clamp(min_zoom, MAX_ZOOM);
     view.cx = view.cx.rem_euclid(w);
     let half_h = rect.height() / 2.0 / view.zoom;
     view.cy = view.cy.clamp(half_h, (h - half_h).max(half_h));
 
     let (cx, cy, zoom) = (view.cx, view.cy, view.zoom);
+    // Screen point → (x, y, cell index), or None off the top/bottom of the map.
     let cell_at = |p: Pos2| -> Option<(f32, f32, usize)> {
         let wp = screen_to_world(cx, cy, zoom, rect, p);
         if wp.y < 0.0 || wp.y >= h {
@@ -88,10 +98,12 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         Some((x, wp.y, i))
     };
 
+    // Remember the hovered cell for the status bar.
     game.hover = pointer.and_then(|p| cell_at(p).map(|c| c.2));
 
     match game.tool {
         Tool::Select => {
+            // Click selects the feature under the cursor.
             if resp.clicked() {
                 if let Some((_, _, i)) = resp.interact_pointer_pos().and_then(cell_at) {
                     let id = world.feature_of[i];
@@ -101,18 +113,22 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             }
         }
         Tool::Raise | Tool::Lower => {
+            // Brush while the left button is held on the map.
             let painting = resp.is_pointer_button_down_on()
                 && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
             if painting {
                 if let Some((x, y, _)) = pointer.and_then(cell_at) {
                     let sign = if game.tool == Tool::Raise { 1.0 } else { -1.0 };
                     let r = game.brush_radius;
+                    // Strength is per second, scaled by frame time (capped so a stall can't make a huge jump).
                     world.apply_brush(x, y, r, sign * game.brush_strength * dt.min(0.1));
+                    // Redraw the affected rows, with a margin for hillshade and coastlines.
                     let y0 = (y - r - 2.0).max(0.0) as usize;
                     let y1 = (y + r + 3.0) as usize;
                     game.layers.update_rows(world, game.mode, y0, y1);
                     game.brushing = true;
                 }
+            // Button released: stop brushing and ask for a recompute.
             } else if game.brushing {
                 game.brushing = false;
                 game.derived_dirty = true;
@@ -122,6 +138,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
 
     // --- Draw ---
     let tex = game.layers.texture(&ctx, world, game.mode);
+    // Visible part of the map in texture coordinates; x can go past [0, 1] and Repeat wraps it.
     let uv = Rect::from_min_max(
         egui::pos2(
             (cx - rect.width() / 2.0 / zoom) / w,
@@ -133,6 +150,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         ),
     );
     painter.image(tex, rect, uv, Color32::WHITE);
+    // Selection highlight drawn on top with the same mapping.
     if let Some(sel) = game.selection {
         let stex = game.layers.selection(&ctx, world, sel);
         painter.image(stex, rect, uv, Color32::WHITE);
@@ -152,6 +170,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         }
     }
 
+    // Hint that a recompute is under way.
     if game.recompute_job.is_some() || game.derived_dirty {
         painter.text(
             rect.right_bottom() + Vec2::new(-12.0, -10.0),
@@ -164,6 +183,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     let _ = now;
 }
 
+// Convert a screen point to world-cell coordinates for the current view.
 fn screen_to_world(cx: f32, cy: f32, zoom: f32, rect: Rect, p: Pos2) -> Pos2 {
     egui::pos2(
         cx + (p.x - rect.center().x) / zoom,
@@ -186,6 +206,7 @@ fn draw_labels(
     let painter = painter.with_clip_rect(rect);
     // Draw the most important labels first and skip any that would overlap
     // one already placed.
+    // Lower numbers draw first.
     let priority = |k: FeatureKind| match k {
         FeatureKind::Ocean => 0,
         FeatureKind::Continent => 1,
@@ -194,12 +215,15 @@ fn draw_labels(
         FeatureKind::Lake => 4,
     };
     let mut order: Vec<&worldgen::Feature> = world.features.iter().collect();
+    // Selected feature first, then by priority, then biggest first.
     order.sort_by_key(|f| (selection != Some(f.id), priority(f.kind), std::cmp::Reverse(f.cells)));
+    // Rectangles of labels already drawn, for overlap checks.
     let mut placed: Vec<Rect> = Vec::new();
     for f in order {
         let selected = selection == Some(f.id);
         let extent = (f.cells as f32).sqrt() * zoom; // rough on-screen size
         let room = f.anchor_room as f32 * zoom;
+        // Hide labels for features too small on screen, or without room for text.
         let visible = selected
             || match f.kind {
                 FeatureKind::Ocean => extent > 120.0,
@@ -210,11 +234,13 @@ fn draw_labels(
         if !visible {
             continue;
         }
+        // Font size grows with on-screen size, within limits per kind.
         let size = match f.kind {
             FeatureKind::Ocean => (extent * 0.045).clamp(12.0, 26.0),
             FeatureKind::Continent => (extent * 0.06).clamp(12.0, 30.0),
             _ => (extent * 0.07).clamp(10.0, 18.0),
         };
+        // Oceans and continents get spaced capitals.
         let text = match f.kind {
             FeatureKind::Ocean | FeatureKind::Continent => spaced_caps(&f.name),
             _ => f.name.clone(),
@@ -222,6 +248,7 @@ fn draw_labels(
         let (fg, halo) = label_colors(mode, f.kind.is_water(), selected);
         let font = FontId::proportional(size);
 
+        // Screen position of the label anchor; one map-width apart on screen is `period`.
         let base_x = rect.center().x + (f.anchor.0 as f32 + 0.5 - cx) * zoom;
         let sy = rect.center().y + (f.anchor.1 as f32 + 0.5 - cy) * zoom;
         let period = w * zoom;
@@ -230,16 +257,19 @@ fn draw_labels(
         let k1 = ((rect.right() - base_x) / period).ceil() as i32 + 1;
         for k in k0..=k1 {
             let sx = base_x + k as f32 * period;
+            // Skip copies well off screen.
             if sx < rect.left() - 400.0 || sx > rect.right() + 400.0 {
                 continue;
             }
             let pos = egui::pos2(sx, sy);
             let galley = painter.layout_no_wrap(text.clone(), font.clone(), fg);
+            // Skip if it would overlap an earlier label (the selected one always draws).
             let r = Rect::from_center_size(pos, galley.size()).expand(3.0);
             if !selected && placed.iter().any(|p| p.intersects(r)) {
                 continue;
             }
             placed.push(r);
+            // Draw a halo by drawing the text offset in 8 directions in the outline colour, then the text on top.
             for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)] {
                 painter.text(pos + Vec2::new(dx, dy), Align2::CENTER_CENTER, &text, font.clone(), halo);
             }
@@ -248,6 +278,7 @@ fn draw_labels(
     }
 }
 
+// (text colour, halo colour) for a label.
 fn label_colors(mode: MapMode, water: bool, selected: bool) -> (Color32, Color32) {
     if selected {
         return (Color32::from_rgb(255, 236, 140), Color32::from_black_alpha(220));
@@ -262,6 +293,7 @@ fn label_colors(mode: MapMode, water: bool, selected: bool) -> (Color32, Color32
 
 /// "Vonpas Ocean" → "V O N P A S   O C E A N" (classic cartographic style).
 fn spaced_caps(s: &str) -> String {
+    // Space out each word's letters; three spaces between words.
     s.split_whitespace()
         .map(|word| word.to_uppercase().chars().map(String::from).collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
