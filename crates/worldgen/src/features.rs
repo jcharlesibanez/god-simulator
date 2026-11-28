@@ -206,8 +206,9 @@ fn build_features(grid: &Grid, feature_of: &[u32], kinds: &[FeatureKind]) -> Vec
     // Tally cell count and real area per feature.
     let mut cells = vec![0u32; kinds.len()];
     let mut area = vec![0f64; kinds.len()];
-    for i in 0..n {
-        let f = feature_of[i] as usize;
+    // Rust: iter().enumerate() yields (index, &value) pairs, so we get the cell index and its feature without indexing by hand.
+    for (i, &f) in feature_of.iter().enumerate().take(n) {
+        let f = f as usize;
         cells[f] += 1;
         area[f] += grid.cell_area_km2(grid.xy(i).1);
     }

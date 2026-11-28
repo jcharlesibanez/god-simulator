@@ -4,7 +4,26 @@ A local god game: generate (or sculpt) a planet, name its oceans and continents,
 watch animal life evolve on it, and, in later phases, watch an intelligent species
 of your own design develop on its own. See `CLAUDE.md` for the full vision.
 
-## Status: Milestone 2, animals
+## Status: Milestone 3, your people
+
+### Your People (Milestone 3)
+
+- **Draw** your intelligent species on a paper canvas (pen sizes, eraser, undo/redo) and
+  describe them in a few words.
+- A **local image AI** paints four naturalist field-guide portraits from your lines
+  (Stable Diffusion 1.5 via DreamShaper 8 + ControlNet Scribble, on your GPU; about
+  15 seconds for four on an RTX 5060). Pick one, paint more, or set how closely it should
+  **follow your lines**. Without the AI, your sketch itself becomes the portrait.
+- The chosen creature is **cut out of its paper** automatically and becomes their map icon.
+- Set their **nature**: name, body mass, diet, favourite climate, hardiness, habitat, band
+  size, temperament, even wings.
+- Choose **homelands**: click as many places as you like, on any continents. The panel says
+  how welcoming each land is and can suit them to the lands you picked.
+- They then live in the world as **forager bands**: they eat, spread and adapt like any
+  species, but forage better and are hard prey (tools, fire, numbers). They **never split
+  into new species**, so bands cut off on different continents stay one people, ready to
+  become separate cultures in Milestone 4. Their portrait, sketch and description are
+  saved with the world.
 
 ### Life (Milestone 2)
 
@@ -63,7 +82,24 @@ cargo run --release -p game -- --load ~/.local/share/god-simulator/saves/Foo.gsw
 
 Controls: scroll = zoom · right/middle drag (or left drag in Select) = pan · WASD/arrows = pan ·
 `1`/`2` = terrain/political · `L` = cycle life overlay · `Q`/`E`/`R`/`T` = select/raise/lower/smite ·
-`Space` = pause · `B` = bestiary · `Esc` = deselect · `?` button = help.
+`Space` = pause · `B` = bestiary · `P` = Your People · `Ctrl+Z` = undo a stroke · `Esc` = deselect ·
+`?` button = help.
+
+### The painter (local image AI)
+
+Your People's portraits come from a small Python server in `sidecar/` that the game starts
+by itself and talks to over `127.0.0.1` only. Set it up once (installs
+[uv](https://docs.astral.sh/uv/) if needed, PyTorch with CUDA 12.8 and diffusers, and
+downloads about 5 GB of models into `sidecar/models/`):
+
+```sh
+sidecar/setup.sh --all        # or without --all for just the default model (~2.7 GB)
+```
+
+It needs an NVIDIA GPU with 6 GB or more (it falls back to the CPU, very slowly). If it
+isn't set up, the game still works: your sketch becomes the portrait. Its log is
+`sidecar/painter.log`. `GOD_SIM_PAINTER_BASE=sd15` switches to plain Stable Diffusion 1.5;
+`GOD_SIM_SIDECAR` and `GOD_SIM_PAINTER_PORT` override where it lives and which port it uses.
 
 ## Development
 
@@ -73,7 +109,9 @@ cargo run --release -p worldgen --example preview -- 7 medium .   # PNG previews
 cargo run --release -p life --example history -- 7 medium 1000   # run life headless, print a summary every century
 cargo run --release -p game -- --demo --screenshot shot.png       # scripted edit + screenshot, then exit
 # more screenshot helpers: --years N (fast-forward), --overlay vegetation|biodiversity|range,
-#                          --closeup (zoom to the richest region), --pick-species, --bestiary
+#                          --closeup (zoom to the richest region), --pick-species, --bestiary,
+#                          --people-demo draw|portrait|nature|homelands|placed (Your People, scripted)
+uv run --project sidecar python sidecar/smoke_test.py OUT_DIR   # painter alone: sketch in, portraits out
 ```
 
 Layout:
@@ -84,18 +122,22 @@ Layout:
   Same seed + parameters → same world.
 - `crates/life`: the engine-independent, deterministic life simulation: the region grid
   (`env`), species and traits (`species`, `naming`), founders (`genesis`), yearly ecology
-  (`dynamics`), speciation (`evolution`), overlays (`render`) and save files (`save`).
+  (`dynamics`), speciation (`evolution`), the player's people (`people`), overlays (`render`)
+  and save files (`save`).
 - `crates/game`: the Bevy app. Typefaces live in `crates/game/assets/fonts` and are compiled
   into the executable. The map is drawn through egui as a `Repeat`-wrapped texture
   (that's what makes the east–west wrap work). Generation and recomputes run on background
-  threads.
+  threads. Your People lives in `designer` (the window), `sketch` (strokes, PNGs, the
+  cut-out) and `painter` (starting and calling the sidecar).
+- `sidecar/`: the painter (`painter.py`), model downloads (`fetch_models.py`), `setup.sh`
+  and a smoke test. Python, managed by uv; its environment and models aren't in git.
 
 ## Roadmap
 
 1. ✅ World + map modes
 2. ✅ Animals: evolving species per landmass, population dynamics, herds, overlays, smiting
-3. Draw your species: an in-game sketch is polished by a local image model (Python sidecar:
-   diffusers + SD 1.5 + ControlNet Scribble)
+3. ✅ Draw your species: an in-game sketch is painted by a local image model (Python sidecar:
+   diffusers + SD 1.5 + ControlNet Scribble) and placed on one or more homelands
 4. Civilisations: a rule-based sim where technology emerges from local materials and needs
    (no fixed tech tree), polities on the political map, and names/descriptions from a local
    LLM (Ollama)
@@ -103,6 +145,10 @@ Layout:
 
 ## Credits
 
+- Image models (downloaded by `sidecar/setup.sh`, not distributed here):
+  [Stable Diffusion 1.5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5) and
+  [DreamShaper 8](https://huggingface.co/Lykon/dreamshaper-8) (CreativeML OpenRAIL-M),
+  [ControlNet 1.1 Scribble](https://huggingface.co/lllyasviel/control_v11p_sd15_scribble) (OpenRAIL).
 - [Cinzel](https://github.com/NDISCOVER/Cinzel) and [EB Garamond](https://github.com/octaviopardo/EBGaramond12),
   under the SIL Open Font License 1.1 (licence texts beside the font files).
 
@@ -125,5 +171,9 @@ from simplest to most involved:
 11. `crates/life/src/env.rs`, `species.rs`: bit flags, `impl FnMut` callbacks, `#[serde(skip)]`/`default`
 12. `crates/life/src/dynamics.rs`: splitting borrows of one struct, `par_chunks_mut`, nested `zip`
 13. `crates/life/src/evolution.rs`, `genesis.rs`: `BTreeMap` for determinism, BFS with `VecDeque`
-14. `crates/game/src/jobs.rs`: threads, `Arc`, `Mutex`, `Send`, `'static`
-15. `crates/game/src/main.rs`, `state.rs`, `fonts.rs`, `map_view.rs`, `herds.rs`, `ui.rs`: Bevy systems, egui, field borrows
+14. `crates/life/src/people.rs`: `Box`, implementing `Display` for an error, `fold`, `#[serde(with)]`
+15. `crates/game/src/jobs.rs`: threads, `Arc`, `Mutex`, `Send`, `'static`
+16. `crates/game/src/sketch.rs`: byte buffers, `windows`, `chunks_exact`, flood fills, `bool::then`
+17. `crates/game/src/painter.rs`: child processes, HTTP with serde, `Drop`, `env!`
+18. `crates/game/src/main.rs`, `state.rs`, `fonts.rs`, `map_view.rs`, `herds.rs`, `designer.rs`, `ui.rs`:
+    Bevy systems, egui, field borrows and destructuring `&mut` structs

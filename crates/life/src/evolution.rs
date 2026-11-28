@@ -50,7 +50,9 @@ pub fn evolve(b: &mut Biosphere) {
         // Rust: indexing with `as usize` because ids are u32 but Vec indices are usize.
         let s = &mut b.species[id as usize];
         adapt(&b.env, s);
-        if living >= MAX_LIVING {
+        // The player's people adapt but never split: separated bands stay one people
+        // (Milestone 4 makes them separate cultures instead).
+        if living >= MAX_LIVING || s.is_people() {
             continue;
         }
         // Rust: `if let Some((regions, how)) = ...` destructures the returned tuple only when a split was chosen.
@@ -251,6 +253,7 @@ fn speciate(b: &mut Biosphere, parent: u32, regions: &[usize], how: Split, rng: 
         total: 0.0,
         range: regions.len() as u32,
         suit: Vec::new(),
+        people: None,
     };
     child.refresh_suit(&b.env);
     b.species[parent as usize].children.push(id);

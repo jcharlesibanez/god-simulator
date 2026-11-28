@@ -396,6 +396,12 @@ pub struct Game {
     pub hover: Option<usize>,
     pub center_on: Option<(u32, u32)>,
     pub help_open: bool,
+    /// The Your People window.
+    pub designer: crate::designer::Designer,
+    /// The local image AI (started the first time Your People opens).
+    pub painter: crate::painter::Painter,
+    /// Textures of the living people's portrait and icon.
+    pub people_art: Option<crate::designer::PeopleArt>,
 }
 
 // A new seed from the current time.
@@ -462,6 +468,9 @@ impl Default for Game {
             hover: None,
             center_on: None,
             help_open: false,
+            designer: Default::default(),
+            painter: Default::default(),
+            people_art: None,
         }
     }
 }
@@ -496,6 +505,11 @@ impl Game {
         self.world = Some(world);
         self.species_sel = None;
         self.confirm_exterminate = None;
+        // Chosen homelands belonged to the old world; the drawing and portraits are kept.
+        self.designer.homes.clear();
+        if self.designer.step == crate::designer::Step::Homelands {
+            self.designer.step = crate::designer::Step::Nature;
+        }
         self.sim.owed = 0.0;
         self.selection = None;
         self.derived_dirty = false;

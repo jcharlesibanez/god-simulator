@@ -109,7 +109,7 @@ fn noun(rng: &mut Rng, t: &Traits) -> &'static str {
         (false, Diet::Carnivore) => &["weasel", "snapper", "marten"],
     };
     // Rust: `*pick(..)` copies the &'static str out of the slice element (&&str → &str).
-    *pick(rng, opts)
+    pick(rng, opts)
 }
 
 // A describing word from climate, habitat, size or colour.
@@ -157,5 +157,5 @@ fn adjective(rng: &mut Rng, t: &Traits) -> &'static str {
         opts.extend_from_slice(&["tawny", "golden"]);
     }
     opts.extend_from_slice(&["striped", "spotted", "lesser", "common", "crested", "long-tailed"]);
-    *pick(rng, &opts)
+    pick(rng, &opts)
 }

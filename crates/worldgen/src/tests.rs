@@ -26,10 +26,11 @@ fn sea_fraction_matches_target() {
         let g = w.grid;
         // Measure the area-weighted share of the planet below sea level.
         let (mut sea, mut total) = (0.0, 0.0);
-        for i in 0..g.len() {
+        // Rust: enumerate() pairs each elevation with its cell index.
+        for (i, &e) in w.elevation.iter().enumerate() {
             let wt = g.weight(g.xy(i).1);
             total += wt;
-            if w.elevation[i] <= 0.0 {
+            if e <= 0.0 {
                 sea += wt;
             }
         }

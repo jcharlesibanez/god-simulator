@@ -32,6 +32,16 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
             if ui.add_enabled(game.life.is_some(), egui::Button::new("Bestiary (B)")).clicked() {
                 game.bestiary_open = !game.bestiary_open;
             }
+            // Your People: design them, or (once they live) show them.
+            let has_people = game.life.as_ref().is_some_and(|b| b.people().is_some());
+            let people_label = "✏ Your People (P)";
+            if ui
+                .add_enabled(game.life.is_some(), egui::Button::new(people_label))
+                .on_hover_text(if has_people { "Show your people" } else { "Draw an intelligent species and place it in the world" })
+                .clicked()
+            {
+                crate::designer::open(game);
+            }
             ui.separator();
 
             ui.label("Map:");
@@ -276,8 +286,8 @@ pub fn atlas_window(ctx: &egui::Context, game: &mut Game) {
                     if items.is_empty() {
                         continue;
                     }
-                    // Rust: cmp() returns an Ordering; b-vs-a gives descending order.
-                    items.sort_by(|a, b| b.cells.cmp(&a.cells));
+                    // Rust: sort_by_key sorts by a key; Reverse makes it descending (biggest first).
+                    items.sort_by_key(|f| std::cmp::Reverse(f.cells));
                     // One collapsible section per kind; continents and oceans start expanded.
                     egui::CollapsingHeader::new(format!("{}s ({})", kind.label(), items.len()))
                         // Rust: matches! again, as a compact "is it one of these variants" test.
@@ -436,14 +446,14 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
                     }
                 });
                 // Rust: `*name == ...` dereferences the &String to compare it with the other String.
-                if let Some(name) = &game.files.confirm_overwrite {
-                    if *name == game.files.save_name {
+                // Rust: a "let chain": `if let PATTERN = x && cond && let ...` runs the block only when every pattern matches and every condition holds (one `if` instead of nested ones).
+                if let Some(name) = &game.files.confirm_overwrite
+                    && *name == game.files.save_name {
                         ui.colored_label(
                             Color32::from_rgb(255, 200, 90),
                             "A save with this name exists. Click Save again to overwrite.",
                         );
                     }
-                }
                 ui.separator();
             }
             ui.heading("Load");
@@ -550,6 +560,8 @@ pub fn help_window(ctx: &egui::Context, game: &mut Game) {
                 ("Space", "Pause / resume time"),
                 ("L", "Cycle life overlay"),
                 ("B", "Bestiary (all species)"),
+                ("P", "Your People: draw them, or show them"),
+                ("Ctrl+Z", "Undo a stroke while drawing"),
                 ("Esc", "Clear selection"),
             ] {
                 ui.label(RichText::new(k).strong());
@@ -614,6 +626,9 @@ pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
         }
         if i.key_pressed(egui::Key::B) && game.life.is_some() {
             game.bestiary_open = !game.bestiary_open;
+        }
+        if i.key_pressed(egui::Key::P) && game.life.is_some() {
+            crate::designer::open(game);
         }
         if i.key_pressed(egui::Key::Escape) {
             game.selection = None;
@@ -745,6 +760,7 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
     let mut spare = false;
     let mut exterminate = false;
     let confirming = game.confirm_exterminate == Some(id);
+    let art = game.people_art.as_ref();
     // Rust: `&mut game.species_rename` is a mutable borrow of one field, while `b` borrows game.life; separate fields, so both are allowed at once.
     let rename_buf = &mut game.species_rename;
     egui::Panel::right("species").resizable(false).default_size(280.0).show(ui, |ui| {
@@ -760,8 +776,23 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
                 }
             });
         });
+        // The player's people get their painted portrait, their description and homelands.
+        // Rust: `as_deref()` turns &Option<Box<People>> into Option<&People>.
+        if let (Some(rec), Some(art)) = (s.people.as_deref(), art.filter(|a| a.id == s.id)) {
+            ui.add_space(4.0);
+            let side = ui.available_width().min(256.0);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            ui.painter().image(art.portrait.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+            resp.on_hover_text(if rec.painted { "Painted by the AI from your sketch" } else { "Your sketch" });
+            if !rec.description.is_empty() {
+                ui.label(RichText::new(&rec.description).italics());
+            }
+            ui.label(RichText::new(format!("First settled in {}", rec.homelands.join(", "))).weak());
+        }
         ui.horizontal(|ui| {
-            portrait(ui, s, egui::vec2(72.0, 48.0));
+            if !s.is_people() {
+                portrait(ui, s, egui::vec2(72.0, 48.0));
+            }
             ui.vertical(|ui| {
                 ui.label(describe(s));
                 match s.extinct {
@@ -806,6 +837,8 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
             let social = match (t.sociality, t.flight) {
                 (x, _) if x < 0.25 => "Solitary",
                 (x, _) if x < 0.6 => "Small groups",
+                // Rust: a guard on a wildcard pattern: this arm applies to the people whatever the tuple holds.
+                _ if s.is_people() => "Bands",
                 (_, true) => "Flocks",
                 _ => "Herds",
             };
@@ -825,7 +858,9 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
         });
         // Lineage: clickable parent and children.
         ui.separator();
-        if let Some(pid) = s.parent {
+        if s.is_people() {
+            ui.label(RichText::new("Your people: one species wherever they live").weak());
+        } else if let Some(pid) = s.parent {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Descended from").weak());
                 if ui.link(&b.species[pid as usize].name).clicked() {
@@ -945,12 +980,14 @@ pub fn bestiary_window(ctx: &egui::Context, game: &mut Game) {
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Groups: fliers first by body plan, then walkers by diet.
-            // Rust: an array of (title, test) pairs, where each test is a closure coerced to a function pointer (they capture nothing).
-            let groups: [(&str, fn(&Species) -> bool); 4] = [
-                ("Herbivores", |s| !s.traits.flight && s.traits.diet() == Diet::Herbivore),
-                ("Omnivores", |s| !s.traits.flight && s.traits.diet() == Diet::Omnivore),
-                ("Carnivores", |s| !s.traits.flight && s.traits.diet() == Diet::Carnivore),
-                ("Birds", |s| s.traits.flight),
+            // Rust: an array of (title, test) pairs, where each test is a closure coerced to a function pointer (they capture nothing). `Group` is a type alias, a short name for the tuple type.
+            type Group = (&'static str, fn(&Species) -> bool);
+            let groups: [Group; 5] = [
+                ("Your people", |s| s.is_people()),
+                ("Herbivores", |s| !s.is_people() && !s.traits.flight && s.traits.diet() == Diet::Herbivore),
+                ("Omnivores", |s| !s.is_people() && !s.traits.flight && s.traits.diet() == Diet::Omnivore),
+                ("Carnivores", |s| !s.is_people() && !s.traits.flight && s.traits.diet() == Diet::Carnivore),
+                ("Birds", |s| !s.is_people() && s.traits.flight),
             ];
             for (title, test) in groups {
                 let mut items: Vec<&Species> = b
@@ -1000,6 +1037,9 @@ pub fn bestiary_window(ctx: &egui::Context, game: &mut Game) {
                             life::Extinction::Natural => format!("Year {}: {} died out", e.year, name(*species)),
                             life::Extinction::Smitten => format!("Year {}: {} smitten", e.year, name(*species)),
                         },
+                        life::EventKind::Arrival { species, lands } => {
+                            format!("Year {}: the {} came forth in {}", e.year, name(*species), lands.join(" and "))
+                        }
                     };
                     ui.label(RichText::new(text).small());
                 }

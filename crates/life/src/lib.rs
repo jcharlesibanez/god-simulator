@@ -20,11 +20,13 @@ pub mod env;
 pub mod evolution;
 pub mod genesis;
 pub mod naming;
+pub mod people;
 pub mod render;
 pub mod save;
 pub mod species;
 
 pub use env::Env;
+pub use people::{People, PlaceError};
 pub use species::{Diet, Extinction, Species, Traits};
 
 use env::COUNT;
@@ -44,6 +46,8 @@ pub struct Event {
 pub enum EventKind {
     Speciation { parent: u32, child: u32 },
     Extinction { species: u32, cause: Extinction },
+    /// The player placed their people on these lands.
+    Arrival { species: u32, lands: Vec<String> },
 }
 
 /// All life on a planet.
@@ -129,7 +133,7 @@ impl Biosphere {
         }
         dynamics::step(self);
         self.year += 1;
-        if self.year % evolution::EVERY == 0 {
+        if self.year.is_multiple_of(evolution::EVERY) {
             evolution::evolve(self);
         }
         // Keep only the most recent history.
@@ -217,8 +221,9 @@ impl Biosphere {
     /// Wipes out a whole species at once.
     pub fn exterminate(&mut self, id: u32) {
         let year = self.year;
-        if let Some(s) = self.species.get_mut(id as usize) {
-            if s.is_alive() {
+        // Rust: a "let chain": `if let PATTERN = x && cond && let ...` runs the block only when every pattern matches and every condition holds (one `if` instead of nested ones).
+        if let Some(s) = self.species.get_mut(id as usize)
+            && s.is_alive() {
                 s.extinct = Some((year, Extinction::Smitten));
                 s.pop = Vec::new();
                 s.suit = Vec::new();
@@ -227,7 +232,6 @@ impl Biosphere {
                 self.events.push(Event { year, kind: EventKind::Extinction { species: id, cause: Extinction::Smitten } });
                 self.changes += 1;
             }
-        }
     }
 
     pub fn rename(&mut self, id: u32, name: &str) {

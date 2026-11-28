@@ -106,7 +106,7 @@ pub fn render_rows(world: &World, mode: MapMode, py0: usize, py1: usize, rgba: &
     let b0 = py0.saturating_sub(margin);
     let b1 = (py1 + margin).min(h);
     let bh = b1 - b0;
-    let fields = CellFields::new(world, b0 / s, (b1 + s - 1) / s);
+    let fields = CellFields::new(world, b0 / s, b1.div_ceil(s));
     let noise = DetailNoise::new(world);
 
     // Pass 1: which pixels are water, plus the per-pixel noise reused below.

@@ -64,9 +64,11 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         }
     }
     // Right/middle drag always pans; left drag pans only in Select mode.
+    // While choosing homelands for your people, clicks pick places and left drag pans.
+    let placing = crate::designer::placing(&game.designer);
     let pan_drag = resp.dragged_by(egui::PointerButton::Secondary)
         || resp.dragged_by(egui::PointerButton::Middle)
-        || (game.tool == Tool::Select && resp.dragged_by(egui::PointerButton::Primary));
+        || ((game.tool == Tool::Select || placing) && resp.dragged_by(egui::PointerButton::Primary));
     if pan_drag {
         let d = resp.drag_delta();
         view.cx -= d.x / view.zoom;
@@ -114,6 +116,19 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     // Rust: c.2 accesses the third element of a tuple.
     game.hover = pointer.and_then(|p| cell_at(p).map(|c| c.2));
 
+    if placing {
+        // Rust: a "let chain": `if let PATTERN = x && cond && let ...` runs the block only when every pattern matches and every condition holds (one `if` instead of nested ones).
+        if resp.clicked()
+            && let Some((x, y, _)) = resp.interact_pointer_pos().and_then(cell_at) {
+                // Rust: `game.life.as_ref()` and `&mut game.designer` borrow two different fields, which the compiler allows alongside the `world` borrow.
+                if let Some(msg) = crate::designer::toggle_home(game.life.as_ref(), &mut game.designer, x as usize, y as usize) {
+                    game.toast = Some((msg.to_string(), now));
+                }
+            }
+        if resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+    } else {
     // Rust: matching on an enum field. Tool::Raise | Tool::Lower shares one arm.
     match game.tool {
         Tool::Select => {
@@ -176,6 +191,7 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             }
         }
     }
+    }
 
     // --- Draw ---
     // Screen pixels covered by one map texel (the map has `s` texels per cell), to pick a level of detail.
@@ -210,20 +226,19 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
         painter.image(otex, rect, uv, Color32::WHITE);
     }
     // Selection highlight drawn on top with the same mapping.
-    if let Some(sel) = game.selection {
-        if let Some(stex) = game.layers.selection(&ctx, world, sel, texel_px) {
+    if let Some(sel) = game.selection
+        && let Some(stex) = game.layers.selection(&ctx, world, sel, texel_px) {
             painter.image(stex, rect, uv, Color32::WHITE);
         }
-    }
 
     draw_labels(&painter, world, &game.layers.labels, game.mode, game.selection, xf);
 
     // Herds and flocks, when zoomed in far enough.
     if let Some(life) = &game.life {
-        herds::draw(&painter, world, life, xf, game.sim.anim, game.species_sel, &mut game.herd_hits);
+        herds::draw(&painter, world, life, xf, game.sim.anim, game.species_sel, game.people_art.as_ref(), &mut game.herd_hits);
         // Name the species under the cursor (in Select mode).
-        if game.tool == Tool::Select {
-            if let Some(id) = pointer.and_then(|p| herds::hit(&game.herd_hits, p)) {
+        if game.tool == Tool::Select && !placing
+            && let Some(id) = pointer.and_then(|p| herds::hit(&game.herd_hits, p)) {
                 let p = pointer.unwrap() + Vec2::new(14.0, -6.0);
                 let name = &life.species[id as usize].name;
                 let font = FontId::proportional(14.0);
@@ -233,15 +248,16 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
                 painter.galley(p, galley, Color32::WHITE);
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-        }
     } else {
         game.herd_hits.clear();
     }
     draw_legend(&painter, game, rect);
+    // Markers for the homelands being chosen.
+    crate::designer::draw_homes(&painter, game, xf, w);
 
     // Brush cursor.
-    if game.tool != Tool::Select {
-        if let Some(p) = pointer {
+    if game.tool != Tool::Select && !placing
+        && let Some(p) = pointer {
             // Rust: match on the tool to pick a colour; `_` covers Lower (Select never gets here).
             let color = match game.tool {
                 Tool::Raise => Color32::from_rgb(255, 200, 80),
@@ -250,7 +266,6 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             };
             painter.circle_stroke(p, game.brush_radius * zoom, Stroke::new(1.5, color));
         }
-    }
 
     // Hint that a recompute is under way.
     if game.recompute_job.is_some() || game.derived_dirty {
@@ -397,7 +412,7 @@ fn draw_labels(
         };
         let mut fits: Vec<(Vec<Pos2>, f32, f32)> = candidates.iter().map(fit).collect();
         // Use the curve (the last candidate) whenever the name fits on it legibly.
-        let best = if fits.len() == 2 && fits[1].2 >= st.min { 1 } else if fits.len() == 2 && fits[1].2 >= fits[0].2 { 1 } else { 0 };
+        let best = if fits.len() == 2 && (fits[1].2 >= st.min || fits[1].2 >= fits[0].2) { 1 } else { 0 };
         // Rust: swap_remove moves the chosen element out of the Vec (we don't need the rest).
         let (line, len, size) = fits.swap_remove(best);
         if size < st.min && !selected {

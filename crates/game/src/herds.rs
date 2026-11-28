@@ -8,6 +8,9 @@
 
 use bevy_egui::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use life::env::{RH, ridx};
+use crate::designer::PeopleArt;
+// Rust: TAU is 2π (a full turn in radians), a ready-made constant more precise than typing 6.28.
+use std::f32::consts::TAU;
 use life::{Biosphere, Diet, Traits};
 use worldgen::World;
 
@@ -56,6 +59,7 @@ pub fn draw(
     xf: ViewXf,
     t: f64,
     selected: Option<u32>,
+    art: Option<&PeopleArt>,
     hits: &mut Vec<(Pos2, f32, u32)>,
 ) {
     hits.clear();
@@ -100,11 +104,12 @@ pub fn draw(
             let rxw = r % life::env::RW;
             let shift = (rxu - rxw as isize) as f32 * c;
             let mut show = life.top_at(r, per_region);
-            // Always show the selected species where it lives.
-            if let Some(sel) = selected {
+            // Always show the selected species and the player's people where they live.
+            // Rust: `art.map(|a| a.id)` is the people's id if there is art for them; chaining two Options with into_iter() walks whichever are Some.
+            for always in selected.into_iter().chain(art.map(|a| a.id)) {
                 // Rust: iter().any() checks membership; push only if it isn't already listed.
-                if !show.iter().any(|(id, _)| *id == sel) && life.present(&life.species[sel as usize], r) {
-                    show.push((sel, life.species[sel as usize].pop[r]));
+                if !show.iter().any(|(id, _)| *id == always) && life.present(&life.species[always as usize], r) {
+                    show.push((always, life.species[always as usize].pop[r]));
                 }
             }
             for (id, dens) in show {
@@ -117,7 +122,7 @@ pub fn draw(
                 let (ax, ay) = (hx as f32 + 0.5 + shift, hy as f32 + 0.5);
                 // Wander smoothly around home; bigger animals amble more slowly.
                 let speed = 0.12 / (1.0 + 0.3 * (tr.mass_kg + 1.0).log10());
-                let (p1, p2, p3) = (unit(h) * 6.28, unit(hash(h)) * 6.28, unit(hash(h ^ 1)) * 6.28);
+                let (p1, p2, p3) = (unit(h) * TAU, unit(hash(h)) * TAU, unit(hash(h ^ 1)) * TAU);
                 let amp = c * 0.22;
                 let mut ox = ((tf * speed + p1).sin() + 0.3 * (tf * speed * 2.3 + p2).sin()) * amp;
                 let mut oy = (tf * speed * 0.8 + p3).cos() * amp * 0.6;
@@ -149,12 +154,23 @@ pub fn draw(
                 let spacing = size * 0.95;
                 let col = Color32::from_rgb(tr.color[0], tr.color[1], tr.color[2]);
                 let dark = darker(col);
+                // The player's people are drawn with the icon cut from their portrait.
+                // Rust: `art.filter(|a| a.id == id)` keeps the art only if this herd is the people.
+                let icon = art.filter(|a| a.id == id);
                 for k in 0..n {
                     // Animals placed on a sunflower spiral around the herd centre (the golden angle, ~137.5°).
                     let a = k as f32 * 2.399_963 + p1;
                     let rad = (k as f32).sqrt() * spacing;
                     let mut at = centre + Vec2::new(a.cos() * rad, a.sin() * rad * 0.6);
-                    if tr.flight {
+                    if let Some(art) = icon {
+                        if tr.flight {
+                            let ph = tf * 1.4 + k as f32 * 0.9 + p2;
+                            at += Vec2::new(ph.cos() * size * 0.8, ph.sin() * size * 0.4 - size * 0.3);
+                        }
+                        // A little bob as they walk.
+                        let bob = (tf * 6.0 + k as f32 * 1.3).sin().abs() * size * 0.08;
+                        person(&painter, art, at - Vec2::new(0.0, bob), size * 1.9, face);
+                    } else if tr.flight {
                         // Birds circle above their spot.
                         let ph = tf * 1.4 + k as f32 * 0.9 + p2;
                         at += Vec2::new(ph.cos() * size * 0.8, ph.sin() * size * 0.4 - size * 0.3);
@@ -233,6 +249,21 @@ pub fn animal(p: &Painter, at: Pos2, s: f32, face: f32, col: Color32, dark: Colo
     }
     p.circle_filled(head, head_r, col);
     p.circle_stroke(head, head_r, outline);
+}
+
+/// One of the player's people: their icon standing on a soft shadow, facing
+/// left (`face` = -1) or right (+1). `h` is the icon's height on screen.
+pub fn person(p: &Painter, art: &PeopleArt, feet: Pos2, h: f32, face: f32) {
+    let w = h * art.icon_aspect;
+    p.add(Shape::ellipse_filled(feet + Vec2::new(0.0, h * 0.04), Vec2::new(w * 0.32, h * 0.07), Color32::from_black_alpha(70)));
+    let rect = Rect::from_min_max(feet - Vec2::new(w / 2.0, h * 0.92), feet + Vec2::new(w / 2.0, h * 0.08));
+    // Mirroring is done by swapping the texture's left and right edges.
+    let uv = if face >= 0.0 {
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0))
+    } else {
+        Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
+    };
+    p.image(art.icon.id(), rect, uv, Color32::WHITE);
 }
 
 /// A bird in flight: two wings in a "V" whose tips rise and fall with `flap` (-1 to 1).

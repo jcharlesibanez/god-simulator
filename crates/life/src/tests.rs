@@ -134,3 +134,104 @@ fn loads_milestone_1_saves() {
     assert!(p.life.is_none());
     assert_eq!(p.world.content_hash(), w.content_hash());
 }
+
+// The most fertile region on each of the `n` biggest landmasses (by region count).
+fn homelands(b: &Biosphere, n: usize) -> Vec<usize> {
+    // Rust: a BTreeMap from landmass id to its regions, so the order is the same every run.
+    let mut by_land: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+    for r in 0..env::COUNT {
+        if b.env.capacity[r] > 0.0 && b.env.landmass[r] != worldgen::NO_FEATURE {
+            by_land.entry(b.env.landmass[r]).or_default().push(r);
+        }
+    }
+    let mut lands: Vec<Vec<usize>> = by_land.into_values().collect();
+    lands.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    lands
+        .iter()
+        .take(n)
+        // Rust: max_by on capacities; `copied()` turns the &usize into a usize.
+        .filter_map(|v| v.iter().copied().max_by(|&x, &y| b.env.capacity[x].total_cmp(&b.env.capacity[y])))
+        .collect()
+}
+
+#[test]
+fn people_live_on_several_homelands_as_one_species() {
+    let (_, mut b) = planet(7);
+    let homes = homelands(&b, 2);
+    assert_eq!(homes.len(), 2, "test world needs two landmasses");
+    let traits = people::suggested_traits(&b.env, &homes);
+    let record = People { description: "tall and furry".into(), portrait_png: vec![1, 2, 3], ..Default::default() };
+    let id = b.bring_forth("Velari", traits, record, &homes).expect("placing should work");
+    assert!(b.people().is_some_and(|p| p.id == id));
+    // Both homelands are settled from the start.
+    let s = &b.species[id as usize];
+    assert!(homes.iter().all(|&r| s.pop[r] > b.env.present[r]));
+    assert_eq!(s.people.as_ref().unwrap().homelands.len(), 2);
+    // A second people isn't allowed while the first lives.
+    assert!(matches!(b.bring_forth("Others", traits, People::default(), &homes), Err(PlaceError::AlreadyPresent(_))));
+    for _ in 0..300 {
+        b.tick();
+    }
+    let s = &b.species[id as usize];
+    assert!(s.is_alive(), "the people died out within 300 years");
+    // Cut off from each other, but still one species.
+    assert!(s.children.is_empty(), "the people split into new species");
+    // Each homeland's landmass still has some of them.
+    for &h in &homes {
+        let lm = b.env.landmass[h];
+        let there: f32 = (0..env::COUNT).filter(|&r| b.env.landmass[r] == lm).map(|r| s.pop[r]).sum();
+        assert!(there > 0.0, "the people vanished from landmass {lm}");
+    }
+}
+
+#[test]
+fn people_placement_errors() {
+    let (_, mut b) = planet(3);
+    let t = people::suggested_traits(&b.env, &[]);
+    assert_eq!(b.bring_forth("X", t, People::default(), &[]), Err(PlaceError::NoHomeland));
+    // Rust: `position` finds the first region with no plant capacity (sea or ice).
+    let sea = (0..env::COUNT).position(|r| b.env.capacity[r] <= 0.0).unwrap();
+    assert_eq!(b.bring_forth("X", t, People::default(), &[sea]), Err(PlaceError::Barren(sea)));
+    assert!(b.people().is_none());
+}
+
+#[test]
+fn people_survive_a_save() {
+    let (w, mut b) = planet(11);
+    let homes = homelands(&b, 1);
+    let t = people::suggested_traits(&b.env, &homes);
+    let png = vec![137u8, 80, 78, 71, 0, 255, 7];
+    let record = People { sketch_png: png.clone(), icon_png: png.clone(), painted: true, ..Default::default() };
+    let id = b.bring_forth("Kesh", t, record, &homes).unwrap();
+    let bytes = save::to_bytes(&w, Some(&b)).unwrap();
+    let back = save::from_bytes(&bytes).unwrap().life.unwrap();
+    let p = back.species[id as usize].people.as_ref().expect("people record lost");
+    assert_eq!(p.sketch_png, png);
+    assert!(p.painted);
+    assert!(matches!(back.events.last().map(|e| &e.kind), Some(EventKind::Arrival { .. })));
+}
+
+/// Tuning aid, not a check: how the people fare over 600 years and what they do
+/// to the rest of life. Run with `cargo test --release people_impact -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn people_impact() {
+    for seed in [7u64, 21, 42] {
+        let (_, base) = planet(seed);
+        let mut a = base.clone();
+        let mut b = base;
+        let homes = homelands(&b, 2);
+        let t = people::suggested_traits(&b.env, &homes);
+        let id = b.bring_forth("V", t, People::default(), &homes).unwrap() as usize;
+        for _ in 0..600 {
+            a.tick();
+            b.tick();
+        }
+        let s = &b.species[id];
+        let land = (0..env::COUNT).filter(|&r| b.env.capacity[r] > 0.0).count();
+        eprintln!(
+            "seed {seed}: without {} living, with {} living; people alive {} range {}/{} regions, ~{:.0} head",
+            a.living().count(), b.living().count(), s.is_alive(), s.range, land, b.head_count(s)
+        );
+    }
+}

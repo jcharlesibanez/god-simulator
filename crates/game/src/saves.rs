@@ -45,8 +45,8 @@ pub fn list() -> Vec<SaveEntry> {
         }
     }
     // Newest first.
-    // Newest first.
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    // Rust: sort_by_key sorts by a key the closure extracts; std::cmp::Reverse flips the order to descending.
+    out.sort_by_key(|e| std::cmp::Reverse(e.modified));
     out
 }
 

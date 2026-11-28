@@ -1,5 +1,7 @@
-//! God Simulator — Milestone 2: a generated world (terrain & political map
-//! modes, renaming, terrain editing, save/load) with evolving animal life.
+//! God Simulator — Milestone 3: a generated world (terrain & political map
+//! modes, renaming, terrain editing, save/load) with evolving animal life,
+//! and an intelligent species the player draws, the local AI paints, and the
+//! player places on one or more homelands.
 //!
 //! Bevy hosts the window, input and frame loop (and will host the life/civ
 //! simulation in later phases); the map itself is drawn through egui as a
@@ -7,11 +9,14 @@
 
 // Game modules: background jobs, the map widget, save slots, game state, and UI panels.
 // Rust: this is a binary crate (an executable), so its root is main.rs. `mod x;` (no pub) declares private modules from x.rs.
+mod designer;
 mod fonts;
 mod herds;
 mod jobs;
 mod map_view;
+mod painter;
 mod saves;
+mod sketch;
 mod state;
 mod ui;
 
@@ -45,6 +50,12 @@ struct DevAutomation {
     zoom: Option<f32>,
     /// Whether the closeup / species pick has been done.
     staged: bool,
+    /// `--people-demo <stage>`: walk through Your People with a ready-made sketch,
+    /// stopping at draw | portrait | nature | homelands | placed (for screenshots).
+    people_demo: Option<String>,
+    /// How far the demo has got (0 = not started), and whether it has reached its stop.
+    people_stage: u8,
+    people_done: bool,
 }
 
 fn main() {
@@ -88,6 +99,7 @@ fn setup(mut commands: Commands, mut game: ResMut<Game>) {
         closeup: args.iter().any(|a| a == "--closeup"),
         pick_species: args.iter().any(|a| a == "--pick-species"),
         zoom: args.iter().position(|a| a == "--zoom").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()),
+        people_demo: args.iter().position(|a| a == "--people-demo").and_then(|i| args.get(i + 1).cloned()),
         ..default()
     });
     // Command line: --seed <n>, --size small|medium|large, --political, --load <file>
@@ -163,8 +175,9 @@ fn poll_jobs(mut game: ResMut<Game>, time: Res<Time>) {
 
     // Recompute climate/rivers/features after terrain edits, in the background.
     // Rust: matching on a reference (&game.recompute_job) binds the fields as references too, so nothing is moved out.
-    if let Some((gen_at_start, job)) = &game.recompute_job {
-        if let Some(fresh) = job.poll() {
+    // Rust: a "let chain": `if let PATTERN = x && cond && let ...` runs the block only when every pattern matches and every condition holds (one `if` instead of nested ones).
+    if let Some((gen_at_start, job)) = &game.recompute_job
+        && let Some(fresh) = job.poll() {
             // Rust: copy the value out now, because the next line modifies game.recompute_job and the borrow of it has to end first.
             let gen_at_start = *gen_at_start;
             game.recompute_job = None;
@@ -191,10 +204,9 @@ fn poll_jobs(mut game: ResMut<Game>, time: Res<Time>) {
                 game.derived_dirty = true;
             }
         }
-    }
     // Start a recompute once the player lets go of the brush (one job at a time).
-    if game.derived_dirty && !game.brushing && game.recompute_job.is_none() {
-        if let Some(w) = game.world.clone() {
+    if game.derived_dirty && !game.brushing && game.recompute_job.is_none()
+        && let Some(w) = game.world.clone() {
             game.derived_dirty = false;
             // Remember which edit this snapshot reflects, to detect staleness later.
             let gen_at_start = w.edit_generation;
@@ -208,7 +220,6 @@ fn poll_jobs(mut game: ResMut<Game>, time: Res<Time>) {
                 }),
             ));
         }
-    }
 }
 
 /// Advances life by however many years the clock owes, within a time budget
@@ -261,6 +272,9 @@ fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>
     // Rust: `&mut *game` reborrows the Game inside ResMut as a plain &mut Game. That lets helpers take &mut Game and lets the compiler see disjoint field borrows.
     let game = &mut *game;
 
+    // Finished portraits, and textures for the people's portrait and icon.
+    designer::poll(&ctx, game);
+    designer::sync_art(&ctx, game);
     // Keyboard shortcuts first, so they apply before widgets read state.
     ui::shortcuts(&ctx, game);
 
@@ -284,6 +298,7 @@ fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>
     // Floating windows and overlays.
     ui::atlas_window(&ctx, game);
     ui::bestiary_window(&ctx, game);
+    designer::window(&ctx, game, now);
     ui::new_world_dialog(&ctx, game);
     ui::files_dialog(&ctx, game, now);
     ui::help_window(&ctx, game);
@@ -293,11 +308,85 @@ fn ui_system(mut contexts: EguiContexts, mut game: ResMut<Game>, time: Res<Time>
     // egui only repaints on input; keep repainting while background work or brushing is under way.
     // Running time animates herds and moves the year counter.
     let sim_running = game.life.is_some() && !game.sim.paused;
-    if game.recompute_job.is_some() || game.brushing || game.life_job.is_some() || sim_running {
+    // Rust: matches! tests a value against a pattern and gives a bool.
+    let painter_waking = game.designer.open && matches!(game.painter.status(), painter::Status::Loading(_));
+    if game.recompute_job.is_some() || game.brushing || game.life_job.is_some() || sim_running || game.designer.job.is_some() || painter_waking {
         ctx.request_repaint();
     }
     // Rust: () is the "unit" type, meaning no value; Ok(()) means success with nothing to return.
     Ok(())
+}
+
+/// One step of the scripted Your People demo; returns true once it has reached `stop`.
+fn people_demo(dev: &mut DevAutomation, game: &mut Game, stop: &str, now: f64) -> bool {
+    use designer::Step;
+    // Rust: `&mut *game` would also work; here `game` is already a plain &mut Game.
+    match dev.people_stage {
+        // Open the designer with a ready-made sketch and description.
+        0 => {
+            designer::open(game);
+            designer::demo_sketch(&mut game.designer);
+            game.designer.description = "a furry upright creature with long arms and a tail".into();
+            dev.people_stage = 1;
+            false
+        }
+        // Wait for the painter to wake, then ask for portraits.
+        1 => match game.painter.status() {
+            painter::Status::Loading(_) | painter::Status::Off => false,
+            painter::Status::Failed(e) => {
+                error!("people demo: painter unavailable: {e}");
+                true
+            }
+            painter::Status::Ready(_) => {
+                if stop == "draw" {
+                    return true;
+                }
+                // Rust: two fields borrowed at once: the designer mutably, the painter immutably.
+                designer::start_painting(&mut game.designer, &game.painter);
+                dev.people_stage = 2;
+                false
+            }
+        },
+        // Wait for the portraits and pick the first one with a usable cut-out.
+        2 => {
+            let d = &mut game.designer;
+            if d.job.is_some() {
+                return false;
+            }
+            d.chosen = d.variants.iter().position(|v| v.cut.is_some());
+            if d.chosen.is_none() {
+                error!("people demo: no usable portrait ({:?})", d.error);
+                return true;
+            }
+            dev.people_stage = 3;
+            stop == "portrait"
+        }
+        3 => {
+            game.designer.step = Step::Nature;
+            dev.people_stage = 4;
+            stop == "nature"
+        }
+        // Homelands on the two biggest landmasses, with the climate suited to them.
+        4 => {
+            let Some(b) = game.life.as_ref() else { return false };
+            let homes = designer::demo_homelands(b, 2);
+            life::people::suit_to(&b.env, &homes, &mut game.designer.traits);
+            game.designer.homes = homes;
+            game.designer.step = Step::Homelands;
+            dev.people_stage = 5;
+            stop == "homelands"
+        }
+        // Bring them forth and zoom in on the first homeland so their bands show.
+        5 => {
+            designer::bring_forth(game, now);
+            if let Some(b) = &game.life {
+                game.view.zoom = dev.zoom.unwrap_or(260.0 / b.env.cell as f32);
+            }
+            dev.people_stage = 6;
+            true
+        }
+        _ => true,
+    }
 }
 
 fn dev_automation(
@@ -329,6 +418,15 @@ fn dev_automation(
         && game.life_job.is_none()
         && game.recompute_job.is_none()
         && !game.derived_dirty;
+    // The Your People demo holds the screenshot back until it reaches its stage.
+    if let Some(stop) = dev.people_demo.clone() {
+        // Rust: `||` short-circuits, so once the demo is done it isn't stepped any further.
+        dev.people_done = dev.people_done || (idle && people_demo(&mut dev, &mut game, &stop, now));
+        if !dev.people_done {
+            dev.ready_since = None;
+            return;
+        }
+    }
     // Once idle: optionally select the most widespread species and/or zoom in on the richest region.
     if idle && (dev.closeup || dev.pick_species) && !dev.staged {
         dev.staged = true;

@@ -54,6 +54,8 @@ struct Consts {
     prey_hi: usize,
     vul: f32,
     rate: f32,
+    /// Foraging skill: 1 for animals, more for the player's people (see `people::FORAGING_SKILL`).
+    skill: f32,
 }
 
 // Rust: a function taking `&Species` (a shared borrow) and returning a new value; nothing is moved out of the species.
@@ -67,6 +69,12 @@ fn consts(s: &Species) -> Consts {
     let pool_w = if small { [0.0, 0.0, 1.0 - f, f] } else { [1.0 - f, f, 0.0, 0.0] };
     // Rust: `*range.start()` reads a bound of a RangeInclusive; `*` copies the usize out of the reference.
     let prey = t.prey_bins();
+    // The player's people forage better and are hard prey (tools, fire, numbers).
+    let (skill, vul) = if s.is_people() {
+        (crate::people::FORAGING_SKILL, t.vulnerability() * crate::people::PREDATION)
+    } else {
+        (1.0, t.vulnerability())
+    };
     Consts {
         alive: s.is_alive(),
         plant: (1.0 - t.carnivory) * m,
@@ -75,8 +83,9 @@ fn consts(s: &Species) -> Consts {
         bin: t.mass_bin(),
         prey_lo: *prey.start(),
         prey_hi: *prey.end(),
-        vul: t.vulnerability(),
+        vul,
         rate: t.growth_rate(),
+        skill,
     }
 }
 
@@ -131,7 +140,8 @@ pub fn step(b: &mut Biosphere) {
                     if p <= 0.0 {
                         continue;
                     }
-                    let su = s.suit[r0 + j];
+                    // Skilled foragers count for more when the food is shared out.
+                    let su = s.suit[r0 + j] * c.skill;
                     if c.plant > 0.0 {
                         for q in 0..POOLS {
                             let d = p * c.plant * c.pool_w[q];
@@ -228,10 +238,11 @@ pub fn step(b: &mut Biosphere) {
                 continue;
             }
             let su = suit[r];
-            // Plant part of the diet: share of demand met, averaged over this species' pools.
+            // Plant part of the diet: share of demand met, averaged over this species' pools
+            // (the same skill-weighted share that was set aside for it above).
             let mut sat_plant = 0.0;
             for q in 0..POOLS {
-                sat_plant += c.pool_w[q] * (plant_ratio[r * POOLS + q] * su).min(1.0);
+                sat_plant += c.pool_w[q] * (plant_ratio[r * POOLS + q] * su * c.skill).min(1.0);
             }
             // Meat part: weighted by how the hunt was spread across size classes.
             let mut sat_meat = 0.0;

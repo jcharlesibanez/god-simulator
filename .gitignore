@@ -1,2 +1,6 @@
 /target
 *.gsw.tmp
+sidecar/.venv
+sidecar/models
+__pycache__
+sidecar/painter.log

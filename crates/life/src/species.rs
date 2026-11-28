@@ -192,11 +192,21 @@ pub struct Species {
     // Rust: #[serde(skip)] leaves the field out of save files; it comes back as Default (an empty Vec) when loading.
     #[serde(skip)]
     pub suit: Vec<f32>,
+    /// The player's drawing and portrait, for their intelligent species only
+    /// (see [`crate::people`]). Saves from before Milestone 3 load with None.
+    // Rust: Option<Box<T>> is None (one pointer-sized word) for every ordinary species; Box keeps the big record off the Species itself.
+    #[serde(default)]
+    pub people: Option<Box<crate::people::People>>,
 }
 
 impl Species {
     pub fn is_alive(&self) -> bool {
         self.extinct.is_none()
+    }
+
+    /// Whether this is the player's intelligent species.
+    pub fn is_people(&self) -> bool {
+        self.people.is_some()
     }
 
     /// "Genus epithet".

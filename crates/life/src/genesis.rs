@@ -83,7 +83,7 @@ pub fn genesis_with(world: &World, prehistory: u64, progress: &mut dyn FnMut(&st
     let settle = HUNTERS_ARRIVE.min(prehistory);
     // Rust: a closure stored in a variable, so both prehistory loops report progress the same way. It takes `progress` as an argument instead of capturing it, so the loops can still lend `progress` out.
     let report = |y: u64, progress: &mut dyn FnMut(&str, f32)| {
-        if y % 10 == 0 {
+        if y.is_multiple_of(10) {
             progress("Evolving early life", y as f32 / prehistory.max(1) as f32);
         }
     };
@@ -138,6 +138,7 @@ fn found(b: &mut Biosphere, rng: &mut Rng, used: &mut HashSet<String>, lm: u32, 
         total: 0.0,
         range: 0,
         suit: Vec::new(),
+        people: None,
     };
     s.refresh_suit(&b.env);
     seed_population(&b.env, &mut s, home, lm);

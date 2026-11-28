@@ -1,0 +1,27 @@
+[project]
+name = "god-simulator-painter"
+version = "0.1.0"
+description = "Local image sidecar for God Simulator: polishes species sketches with SD 1.5 + ControlNet Scribble."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.7",
+    "diffusers>=0.32",
+    "transformers>=4.45",
+    "accelerate>=1.0",
+    "safetensors>=0.4",
+    "pillow>=10",
+    "huggingface-hub>=0.26",
+]
+
+# PyTorch's CUDA builds live on their own package index. The RTX 50-series
+# (Blackwell) needs CUDA 12.8 or newer.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[tool.uv]
+package = false
