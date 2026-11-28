@@ -49,7 +49,12 @@ pub fn evolve(b: &mut Biosphere) {
         let mut rng = Rng::derive(b.seed ^ 0x11FE, year.wrapping_mul(1_000_003) ^ id as u64);
         // Rust: indexing with `as usize` because ids are u32 but Vec indices are usize.
         let s = &mut b.species[id as usize];
-        adapt(&b.env, s);
+        // Once civilisation runs the people (`managed`), each of their cultures adapts to its
+        // own lands instead (civ's `Culture::climate`), so the species as a whole stops drifting:
+        // otherwise frontier bands in the cold would change the bodies of farmers far away.
+        if !s.managed {
+            adapt(&b.env, s);
+        }
         // The player's people adapt but never split: separated bands stay one people
         // (Milestone 4 makes them separate cultures instead).
         if living >= MAX_LIVING || s.is_people() {
@@ -254,6 +259,7 @@ fn speciate(b: &mut Biosphere, parent: u32, regions: &[usize], how: Split, rng: 
         range: regions.len() as u32,
         suit: Vec::new(),
         people: None,
+        managed: false,
     };
     child.refresh_suit(&b.env);
     b.species[parent as usize].children.push(id);

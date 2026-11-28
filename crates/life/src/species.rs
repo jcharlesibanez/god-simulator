@@ -197,6 +197,10 @@ pub struct Species {
     // Rust: Option<Box<T>> is None (one pointer-sized word) for every ordinary species; Box keeps the big record off the Species itself.
     #[serde(default)]
     pub people: Option<Box<crate::people::People>>,
+    /// Population set from outside each year (by the civilisation simulation)
+    /// instead of by ecology. The species still eats, hunts and is hunted.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 impl Species {

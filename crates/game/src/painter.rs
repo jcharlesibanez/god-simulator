@@ -96,6 +96,19 @@ impl Painter {
     }
 
 
+    /// Stops the painter if we started it, to free the GPU (the scribe needs it).
+    /// It can be started again later.
+    pub fn stop(&mut self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take() {
+                let _ = agent(Duration::from_secs(1)).post(&format!("http://127.0.0.1:{}/shutdown", self.port)).send_empty();
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        self.started = false;
+        *self.status.lock().unwrap() = Status::Off;
+    }
+
     /// Starts the sidecar in the background, once. Safe to call every frame.
     pub fn ensure_started(&mut self) {
         if self.started {

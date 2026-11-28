@@ -103,10 +103,15 @@ pub fn step(b: &mut Biosphere) {
     let species = &mut b.species;
     // Rust: `.iter().map(consts).collect()` passes each &Species to the `consts` function by name.
     let k: Vec<Consts> = species.iter().map(consts).collect();
+    // Land cleared for fields and towns holds fewer wild plants.
+    let cleared = &b.cleared;
 
     // --- 1. Plants regrow toward capacity (with a little seeding so bare ground recovers) ---
     // Rust: zip pairs two iterators element by element; par_iter_mut runs this across threads.
-    plants.par_iter_mut().zip(env.capacity.par_iter()).for_each(|(p, &cap)| {
+    // Rust: enumerate() adds the region index, needed to look up how much of it is cleared.
+    plants.par_iter_mut().zip(env.capacity.par_iter()).enumerate().for_each(|(r, (p, &cap))| {
+        // Rust: `.get(r).map_or(1.0, ..)` copes with an empty `cleared` (no civilisation yet).
+        let cap = cap * cleared.get(r).map_or(1.0, |c| 1.0 - c.clamp(0.0, 0.95));
         if cap <= 0.0 {
             *p = 0.0;
             return;
@@ -227,7 +232,8 @@ pub fn step(b: &mut Biosphere) {
     // --- 5. Each species grows or shrinks, then disperses (in parallel, one species per task) ---
     // Rust: par_iter_mut().zip(&k) hands each thread a &mut Species with its read-only &Consts; species never touch each other here, so this is safe without locks.
     species.par_iter_mut().zip(&k).for_each(|(s, c)| {
-        if !c.alive {
+        // A managed population (the player's people once civilisation runs) is set from outside.
+        if !c.alive || s.managed {
             return;
         }
         // Rust: destructuring borrows: `let Species { pop, suit, .. } = s;` gives separate &mut to the pop and suit fields, so the closure below can read suit while writing pop.

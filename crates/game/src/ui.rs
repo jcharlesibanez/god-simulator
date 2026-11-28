@@ -22,7 +22,7 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
                 game.new_world.open = true;
             }
             let has_world = game.world.is_some();
-            if ui.button("Save / Load…").clicked() {
+            if ui.button("Save/Load…").clicked() {
                 game.files.open = true;
             }
             // Atlas only makes sense once a world exists.
@@ -32,9 +32,23 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
             if ui.add_enabled(game.life.is_some(), egui::Button::new("Bestiary (B)")).clicked() {
                 game.bestiary_open = !game.bestiary_open;
             }
+            if ui
+                .add_enabled(game.civ.is_some(), egui::Button::new("📜 Chronicle (H)"))
+                .on_hover_text("The history of your people's civilisations")
+                .clicked()
+            {
+                game.chronicle_open = !game.chronicle_open;
+            }
+            if ui
+                .add_enabled(game.civ.is_some(), egui::Button::new("📈 Progress (G)"))
+                .on_hover_text("How advanced civilisation is: what your people can and can't do yet")
+                .clicked()
+            {
+                game.progress_open = !game.progress_open;
+            }
             // Your People: design them, or (once they live) show them.
             let has_people = game.life.as_ref().is_some_and(|b| b.people().is_some());
-            let people_label = "✏ Your People (P)";
+            let people_label = "✏ People (P)";
             if ui
                 .add_enabled(game.life.is_some(), egui::Button::new(people_label))
                 .on_hover_text(if has_people { "Show your people" } else { "Draw an intelligent species and place it in the world" })
@@ -44,24 +58,64 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
             }
             ui.separator();
 
-            ui.label("Map:");
             // Rust: passing `&mut game.mode` lets the widget write the new value directly into our state when clicked.
-            ui.selectable_value(&mut game.mode, MapMode::Terrain, "🌍 Terrain (1)");
-            ui.selectable_value(&mut game.mode, MapMode::Political, "🗺 Political (2)");
-            // Life overlay picker, drawn on top of either map mode.
+            ui.selectable_value(&mut game.mode, MapMode::Terrain, "Terrain (1)");
+            ui.selectable_value(&mut game.mode, MapMode::Political, "Political (2)");
+            // Overlay picker: life overlays, and civilisation map modes once there is a civilisation.
+            let current = match game.civ_overlay {
+                Some(c) => c.label(),
+                None => game.overlay.label().to_string(),
+            };
             egui::ComboBox::from_id_salt("overlay")
-                .selected_text(format!("{} (L)", game.overlay.label()))
+                .selected_text(format!("{current} (L)"))
                 .show_ui(ui, |ui| {
                     for o in Overlay::ALL {
-                        ui.selectable_value(&mut game.overlay, o, o.label());
+                        // Rust: `selectable_label(selected, text)` returns a Response; clicking it picks this overlay.
+                        if ui.selectable_label(game.civ_overlay.is_none() && game.overlay == o, o.label()).clicked() {
+                            game.overlay = o;
+                            game.civ_overlay = None;
+                        }
+                    }
+                    if let Some(c) = &game.civ {
+                        ui.separator();
+                        use civ::render::CivOverlay;
+                        for o in [CivOverlay::Technology, CivOverlay::Cultures, CivOverlay::Population] {
+                            if ui.selectable_label(game.civ_overlay == Some(o), o.label()).clicked() {
+                                game.civ_overlay = Some(o);
+                                game.overlay = Overlay::Off;
+                            }
+                        }
+                        // Where a technique is known (only techniques someone has found).
+                        ui.menu_button("Who knows…", |ui| {
+                            for t in civ::Technique::ALL {
+                                if c.firsts & t.bit() == 0 {
+                                    continue;
+                                }
+                                let o = CivOverlay::Knows(t);
+                                if ui.selectable_label(game.civ_overlay == Some(o), t.name()).clicked() {
+                                    game.civ_overlay = Some(o);
+                                    game.overlay = Overlay::Off;
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
             ui.separator();
 
-            ui.label("Tool:");
             ui.selectable_value(&mut game.tool, Tool::Select, "Select (Q)");
-            ui.selectable_value(&mut game.tool, Tool::Raise, "Raise land (E)");
-            ui.selectable_value(&mut game.tool, Tool::Lower, "Lower land (R)");
+            // Once the people have settled, the land is theirs and can't be reshaped.
+            let settled = game.world_settled();
+            if settled {
+                ui.label(RichText::new("🔒").weak())
+                    .on_hover_text("The land is settled: once your people build villages, the world is theirs. You can only watch (and name things).");
+                if matches!(game.tool, Tool::Raise | Tool::Lower) {
+                    game.tool = Tool::Select;
+                }
+            } else {
+                ui.selectable_value(&mut game.tool, Tool::Raise, "Raise (E)").on_hover_text("Raise land");
+                ui.selectable_value(&mut game.tool, Tool::Lower, "Lower (R)").on_hover_text("Lower land");
+            }
             ui.selectable_value(&mut game.tool, Tool::Smite, "⚡ Smite (T)")
                 .on_hover_text("Strike down animals under the brush");
             // Brush settings only appear for the brush tools; strength uses a log slider for its wide range.
@@ -89,6 +143,9 @@ pub fn top_bar(ui: &mut egui::Ui, game: &mut Game) {
                 }
                 ui.separator();
                 time_controls(ui, game);
+                if game.civ.is_some() {
+                    ui.checkbox(&mut game.auto_pause, "").on_hover_text("Pause at turning points of history");
+                }
             });
         });
     });
@@ -150,6 +207,23 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
                         ui.label(RichText::new(format!("· mostly {}", b.species[id as usize].name)).weak());
                     }
                 }
+                // Who lives and rules here.
+                if let Some(c) = game.civ.as_ref().filter(|c| c.is_ready() && !w.is_water(i)) {
+                    let (x, y) = w.grid.xy(i);
+                    let r = c.land.cell;
+                    let r = life::env::ridx((x / r) as isize, y / r);
+                    let o = c.owner[r];
+                    let cu = c.culture_of[r];
+                    if o != civ::NONE || cu != civ::NONE {
+                        ui.separator();
+                    }
+                    if o != civ::NONE {
+                        ui.label(RichText::new(&c.polities[o as usize].name).strong());
+                    }
+                    if cu != civ::NONE {
+                        ui.label(RichText::new(format!("· the {} ({})", c.cultures[cu as usize].name, approx(c.pop[r] as f64))).weak());
+                    }
+                }
                 ui.separator();
                 // Name and kind of the feature under the cursor.
                 if let Some(f) = w.feature_at(i) {
@@ -174,6 +248,10 @@ pub fn status_bar(ui: &mut egui::Ui, game: &Game) {
 pub fn selection_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
     if game.species_sel.is_some() {
         species_panel(ui, game, now);
+        return;
+    }
+    if game.civ_sel.is_some() {
+        crate::civ_ui::civ_panel(ui, game, now);
         return;
     }
     // Rust: both must be Some, otherwise return; as_ref borrows the world instead of moving it.
@@ -492,7 +570,7 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
             game.toast("Wait for the map to finish updating, then save.", now);
         } else if let Some(w) = &game.world {
             // Rust: match on Result<(), SaveError>: Ok(()) matches success with no value. as_ref() lends the biosphere without moving it.
-            match life::save::save_file(&path, w, game.life.as_ref()) {
+            match civ::save::save_file(&path, w, game.life.as_ref(), game.civ.as_ref()) {
                 Ok(()) => {
                     // Rust: file_stem() is an Option (None for paths like ".."); unwrap() is safe since we built this path from a name.
                     game.toast(format!("Saved {}", path.file_stem().unwrap().to_string_lossy()), now);
@@ -505,9 +583,9 @@ pub fn files_dialog(ctx: &egui::Context, game: &mut Game, now: f64) {
     }
     // Load replaces the current world.
     if let Some(path) = load_from {
-        match life::save::load_file(&path) {
-            Ok(life::save::Planet { world, life }) => {
-                game.set_world(world, life);
+        match civ::save::load_file(&path) {
+            Ok(civ::save::Planet { world, life, civ }) => {
+                game.set_world(world, life, civ);
                 game.files.save_name = path.file_stem().unwrap().to_string_lossy().into_owned();
                 game.files.open = false;
                 game.toast("World loaded", now);
@@ -561,6 +639,9 @@ pub fn help_window(ctx: &egui::Context, game: &mut Game) {
                 ("L", "Cycle life overlay"),
                 ("B", "Bestiary (all species)"),
                 ("P", "Your People: draw them, or show them"),
+                ("H", "The chronicle of their history"),
+                ("G", "Progress: how advanced civilisation is"),
+                ("Click (political map)", "Select a polity; click a town to select it"),
                 ("Ctrl+Z", "Undo a stroke while drawing"),
                 ("Esc", "Clear selection"),
             ] {
@@ -609,11 +690,19 @@ pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
         if i.key_pressed(egui::Key::Q) {
             game.tool = Tool::Select;
         }
-        if i.key_pressed(egui::Key::E) {
+        // Rust: `game.world_settled()` borrows game only for the call, so it can sit inside the input closure.
+        let settled = game.world_settled();
+        if i.key_pressed(egui::Key::E) && !settled {
             game.tool = Tool::Raise;
         }
-        if i.key_pressed(egui::Key::R) {
+        if i.key_pressed(egui::Key::R) && !settled {
             game.tool = Tool::Lower;
+        }
+        if i.key_pressed(egui::Key::H) && game.civ.is_some() {
+            game.chronicle_open = !game.chronicle_open;
+        }
+        if i.key_pressed(egui::Key::G) && game.civ.is_some() {
+            game.progress_open = !game.progress_open;
         }
         if i.key_pressed(egui::Key::T) {
             game.tool = Tool::Smite;
@@ -622,7 +711,8 @@ pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
             game.sim.paused = !game.sim.paused;
         }
         if i.key_pressed(egui::Key::L) {
-            game.overlay = game.overlay.next();
+            game.overlay = if game.civ_overlay.is_some() { Overlay::Vegetation } else { game.overlay.next() };
+            game.civ_overlay = None;
         }
         if i.key_pressed(egui::Key::B) && game.life.is_some() {
             game.bestiary_open = !game.bestiary_open;
@@ -633,6 +723,7 @@ pub fn shortcuts(ctx: &egui::Context, game: &mut Game) {
         if i.key_pressed(egui::Key::Escape) {
             game.selection = None;
             game.species_sel = None;
+            game.civ_sel = None;
         }
     });
 }
@@ -648,7 +739,7 @@ fn kind_color(k: FeatureKind) -> Color32 {
 
 // Format a number with thousands separators, e.g. 1234567 → "1,234,567".
 // Rust: chars().enumerate() walks the characters with their index; push(',') and push(c) append one char to the String.
-fn thousands(v: f64) -> String {
+pub(crate) fn thousands(v: f64) -> String {
     let s = format!("{:.0}", v);
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -705,7 +796,7 @@ fn mass_text(kg: f32) -> String {
 }
 
 /// "3.4 million", "52,000", "870".
-fn approx(n: f64) -> String {
+pub(crate) fn approx(n: f64) -> String {
     if n >= 1e9 {
         format!("{:.1} billion", n / 1e9)
     } else if n >= 1e6 {
@@ -761,6 +852,10 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
     let mut exterminate = false;
     let confirming = game.confirm_exterminate == Some(id);
     let art = game.people_art.as_ref();
+    let civ = game.civ.as_ref();
+    // Once the people have settled, they're beyond the player's power.
+    let untouchable = s.is_people() && civ.is_some_and(|c| c.settled());
+    let mut open_cultures = false;
     // Rust: `&mut game.species_rename` is a mutable borrow of one field, while `b` borrows game.life; separate fields, so both are allowed at once.
     let rename_buf = &mut game.species_rename;
     egui::Panel::right("species").resizable(false).default_size(280.0).show(ui, |ui| {
@@ -803,7 +898,12 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
                         ui.colored_label(Color32::from_rgb(220, 160, 120), format!("Extinct since year {year}"));
                     }
                     None => {
-                        ui.label(format!("Population ≈ {}", approx(b.head_count(s))));
+                        // The people's numbers come from their civilisations.
+                        let pop = match (s.is_people(), civ) {
+                            (true, Some(c)) => c.total_pop(),
+                            _ => b.head_count(s),
+                        };
+                        ui.label(format!("Population ≈ {}", approx(pop)));
                     }
                 }
             });
@@ -860,6 +960,13 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
         ui.separator();
         if s.is_people() {
             ui.label(RichText::new("Your people: one species wherever they live").weak());
+            if let Some(c) = civ {
+                let n = c.living_cultures().count();
+                ui.label(format!("{n} {} · {} polities", if n == 1 { "culture" } else { "cultures" }, c.living_polities().count()));
+                if ui.link("Open the chronicle").clicked() {
+                    open_cultures = true;
+                }
+            }
         } else if let Some(pid) = s.parent {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Descended from").weak());
@@ -911,7 +1018,9 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
             });
             ui.add_space(8.0);
             // Two-step: first click asks, second confirms.
-            if confirming {
+            if untouchable {
+                ui.label(RichText::new("They have settled; their fate is their own now.").weak().italics());
+            } else if confirming {
                 ui.colored_label(Color32::from_rgb(255, 150, 120), format!("Wipe out every {}?", s.name));
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("⚡ Yes, smite them").color(Color32::from_rgb(255, 110, 80))).clicked() {
@@ -956,6 +1065,9 @@ fn species_panel(ui: &mut egui::Ui, game: &mut Game, now: f64) {
     }
     if close {
         game.species_sel = None;
+    }
+    if open_cultures {
+        game.chronicle_open = true;
     }
 }
 

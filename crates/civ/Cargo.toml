@@ -1,0 +1,14 @@
+[package]
+name = "civ"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Civilisations for God Simulator: cultures, technology from local materials, settlements and polities (no engine dependencies)."
+
+[dependencies]
+worldgen = { path = "../worldgen" }
+life = { path = "../life" }
+rayon = "1.12.0"
+rmp-serde = "1.3.1"
+serde = { version = "1.0.229", features = ["derive"] }
+zstd = "0.14.5"

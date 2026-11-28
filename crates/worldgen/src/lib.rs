@@ -7,6 +7,7 @@
 pub mod biome;
 pub mod climate;
 pub mod features;
+pub mod geology;
 pub mod grid;
 pub mod hydrology;
 pub mod labels;
@@ -126,6 +127,11 @@ pub struct World {
     pub edit_generation: u64,
     /// How many times derived data has been recomputed (salts new names).
     pub recompute_count: u64,
+    /// What the land is made of (derived, like biomes). Saves from before
+    /// Milestone 4 have none; [`World::ensure_geology`] fills it in.
+    // Rust: #[serde(default)] lets older saves without this field load, with an empty Geology.
+    #[serde(default)]
+    pub geology: geology::Geology,
 }
 
 /// Generation stages reported to the progress callback.
@@ -185,6 +191,7 @@ pub fn generate_with_progress(
         features: Vec::new(),
         edit_generation: 0,
         recompute_count: 0,
+        geology: Default::default(),
     };
     // Steps 3–6: climate, rivers, biomes, features (fresh names, nothing to keep).
     // Rust: `progress` is already a &mut, so it's passed along (reborrowed) as is.
@@ -330,6 +337,16 @@ impl World {
         }
         self.feature_of = fm.feature_of;
         self.features = fm.features;
+        // Geology: rocks and deposits from tectonics, relief, climate and rivers.
+        self.geology = geology::compute(self);
+    }
+
+    /// Computes the geology if this world doesn't have it yet (a save from
+    /// before Milestone 4).
+    pub fn ensure_geology(&mut self) {
+        if !self.geology.is_ready(self.grid.len()) {
+            self.geology = geology::compute(self);
+        }
     }
 
     /// FNV-1a hash over the generated content, for determinism checks.

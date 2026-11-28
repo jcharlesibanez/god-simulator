@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/worldgen", "crates/life", "crates/game"]
+members = ["crates/worldgen", "crates/life", "crates/civ", "crates/game"]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 
 # Keep debug builds playable: optimise dependencies (Bevy) even in dev.
 [profile.dev]

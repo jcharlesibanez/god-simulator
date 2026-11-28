@@ -12,6 +12,7 @@ path = "src/main.rs"
 base64 = "0.23.1"
 bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "x11", "wayland"] }
 bevy_egui = "0.43.1"
+civ = { path = "../civ" }
 directories = "6.0.0"
 life = { path = "../life" }
 png = "0.18.1"

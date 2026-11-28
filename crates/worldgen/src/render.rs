@@ -220,6 +220,23 @@ impl Sample {
     }
 }
 
+/// The same wiggle the map's coastlines get, for overlays drawn from the cell
+/// grid (such as political borders) that should follow it.
+pub struct Warp(DetailNoise);
+
+impl Warp {
+    pub fn new(world: &World) -> Warp {
+        Warp(DetailNoise::new(world))
+    }
+
+    /// How far (in cells) the map looks up pixel (`px`, `py`) of a raster
+    /// with `s` pixels per cell, as (du, dv).
+    pub fn at(&self, px: usize, py: usize, s: usize, g: &Grid) -> (f32, f32) {
+        let n = self.0.at(px, py, s, g);
+        (n.0 * WARP, n.1 * WARP)
+    }
+}
+
 /// Fine fractal noise sampled on the sphere (so it wraps seamlessly): two
 /// fields for the domain warp, and one that textures the surface.
 struct DetailNoise {
@@ -462,7 +479,7 @@ fn political_px(water: bool, tex: f32, to_land: f32, to_water: f32, s: f32) -> [
 
 /// Approximate Euclidean distance transform (chamfer 1/√2), wrapping east–west.
 /// `d` holds 0 at sources and `cap` elsewhere on entry; distances on exit (≤ cap).
-fn chamfer(d: &mut [f32], w: usize, h: usize, cap: f32) {
+pub fn chamfer(d: &mut [f32], w: usize, h: usize, cap: f32) {
     const D1: f32 = 1.0;
     const D2: f32 = std::f32::consts::SQRT_2;
     // After a full row, sweep on past the seam for a while so distances flow across the wrap.

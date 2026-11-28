@@ -72,6 +72,10 @@ pub struct Biosphere {
     /// Bumped whenever anything changes, so the UI knows when to redraw overlays.
     #[serde(skip)]
     pub changes: u64,
+    /// Share of each region's wild plant cover cleared for fields and towns
+    /// (set by the civilisation simulation; empty before there is one).
+    #[serde(default)]
+    pub cleared: Vec<f32>,
 }
 
 /// Most history entries kept.
@@ -90,6 +94,7 @@ impl Biosphere {
             env: Default::default(),
             place_names: Default::default(),
             changes: 0,
+            cleared: Vec::new(),
         }
     }
 
@@ -165,6 +170,35 @@ impl Biosphere {
         if !self.env.is_ready() {
             return;
         }
+        let hits = self.brush_hits(grid, cx, cy, radius);
+        // A brush wider than the map would list some regions twice; that only makes it stronger.
+        let year = self.year;
+        for s in self.species.iter_mut().filter(|s| s.is_alive()) {
+            // Rust: `only.is_some_and(|id| id != s.id)` is true when a target was given and this isn't it.
+            // Managed populations (the civilised people) aren't touched here; their own simulation handles them.
+            if only.is_some_and(|id| id != s.id) || s.managed {
+                continue;
+            }
+            let mut struck = false;
+            for &(r, frac) in &hits {
+                if s.pop[r] > 0.0 {
+                    s.pop[r] *= (1.0 - strength * frac).max(0.0);
+                    struck = true;
+                }
+            }
+            if struck {
+                s.smitten = Some(year);
+            }
+        }
+        self.changes += 1;
+    }
+
+    /// The regions a round brush at world cell (`cx`, `cy`) touches, each with
+    /// the brush's average strength over its land (0–1, fading to the rim).
+    pub fn brush_hits(&self, grid: &Grid, cx: f32, cy: f32, radius: f32) -> Vec<(usize, f32)> {
+        if !self.env.is_ready() {
+            return Vec::new();
+        }
         let c = self.env.cell as f32;
         let r2 = radius.max(0.5);
         // Regions overlapping the brush's bounding box (columns wrap later).
@@ -197,25 +231,7 @@ impl Biosphere {
                 }
             }
         }
-        // A brush wider than the map would list some regions twice; that only makes it stronger.
-        let year = self.year;
-        for s in self.species.iter_mut().filter(|s| s.is_alive()) {
-            // Rust: `only.is_some_and(|id| id != s.id)` is true when a target was given and this isn't it.
-            if only.is_some_and(|id| id != s.id) {
-                continue;
-            }
-            let mut struck = false;
-            for &(r, frac) in &hits {
-                if s.pop[r] > 0.0 {
-                    s.pop[r] *= (1.0 - strength * frac).max(0.0);
-                    struck = true;
-                }
-            }
-            if struck {
-                s.smitten = Some(year);
-            }
-        }
-        self.changes += 1;
+        hits
     }
 
     /// Wipes out a whole species at once.

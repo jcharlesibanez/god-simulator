@@ -142,7 +142,8 @@ pub fn open(game: &mut Game) {
         return;
     }
     game.designer.open = true;
-    // Wake the painter now, so its models load while the player draws.
+    // Free the GPU from the scribe's model, then wake the painter so its models load while the player draws.
+    game.scribe.unload();
     game.painter.ensure_started();
 }
 

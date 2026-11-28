@@ -4,3 +4,5 @@ sidecar/.venv
 sidecar/models
 __pycache__
 sidecar/painter.log
+sidecar/ollama
+sidecar/scribe.log

@@ -235,3 +235,30 @@ fn people_impact() {
         );
     }
 }
+
+// The civilisation simulation sets the people's numbers itself: ecology must leave a managed
+// population alone, and cleared land must hold fewer wild plants.
+#[test]
+fn managed_populations_and_cleared_land() {
+    let (_, mut b) = planet(7);
+    let id = b.living().max_by_key(|s| s.range).unwrap().id;
+    b.species[id as usize].managed = true;
+    let before = b.species[id as usize].pop.clone();
+    b.tick();
+    assert_eq!(b.species[id as usize].pop, before, "a managed population changed by itself");
+    // Clear most of every region; plants fall well below what the climate allows.
+    b.cleared = vec![0.8; env::COUNT];
+    for _ in 0..20 {
+        b.tick();
+    }
+    let (plants, cap): (f32, f32) = (b.plants.iter().sum(), b.env.capacity.iter().sum());
+    assert!(plants < 0.35 * cap, "plants {plants} vs capacity {cap}");
+    // The smite brush passes over managed populations.
+    let r = b.species[id as usize].densest_region().unwrap();
+    let (rx, ry) = env::rxy(r);
+    let c = b.env.cell as f32;
+    let before = b.species[id as usize].pop[r];
+    let grid = worldgen::Grid::new(env::RW * b.env.cell, env::RH * b.env.cell);
+    b.smite(&grid, rx as f32 * c + c / 2.0, ry as f32 * c + c / 2.0, c * 2.0, 1.0, None);
+    assert_eq!(b.species[id as usize].pop[r], before);
+}

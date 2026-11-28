@@ -135,21 +135,40 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
             // Click selects a herd's species if one is under the cursor, otherwise the feature there.
             if resp.clicked() {
                 let pos = resp.interact_pointer_pos();
+                // Towns first (they're small targets), then herds, then polities (political map), then features.
+                let town = pos.and_then(|p| herds::hit(&game.settlement_hits, p));
+                let polity = pos.and_then(cell_at).and_then(|(_, _, i)| {
+                    let t = game.layers.territory.as_ref()?;
+                    let o = *t.owner.get(i)?;
+                    (game.mode == MapMode::Political && o != civ::NONE).then_some(o)
+                });
+                if let Some(sid) = town {
+                    game.civ_sel = Some(crate::state::CivSel::Settlement(sid));
+                    game.selection = None;
+                    game.species_sel = None;
+                    game.civ_rename = game.civ.as_ref().map(|c| c.settlements[sid as usize].name.clone()).unwrap_or_default();
                 // Rust: `pos.and_then(|p| ...)` runs the hit test only if there is a click position.
-                if let Some(id) = pos.and_then(|p| herds::hit(&game.herd_hits, p)) {
+                } else if let Some(id) = pos.and_then(|p| herds::hit(&game.herd_hits, p)) {
                     // Set the fields directly: calling game.select_species() would borrow all of `game`
                     // while `world` (borrowed from game.world) is still in use.
                     game.species_sel = Some(id);
                     game.selection = None;
+                    game.civ_sel = None;
                     game.confirm_exterminate = None;
                     if let Some(life) = &game.life {
                         game.species_rename = life.species[id as usize].name.clone();
                     }
+                } else if let Some(pid) = polity {
+                    game.civ_sel = Some(crate::state::CivSel::Polity(pid));
+                    game.selection = None;
+                    game.species_sel = None;
+                    game.civ_rename = game.civ.as_ref().map(|c| c.polities[pid as usize].name.clone()).unwrap_or_default();
                 // Rust: a closure can be passed by name (cell_at) where a function is expected.
                 } else if let Some((_, _, i)) = pos.and_then(cell_at) {
                     let id = world.feature_of[i];
                     game.selection = Some(id);
                     game.species_sel = None;
+                    game.civ_sel = None;
                     game.rename_buf = world.features[id as usize].name.clone();
                 }
             }
@@ -187,6 +206,12 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
                     let only = if game.smite_selected_only { game.species_sel } else { None };
                     let strength = 1.0 - (-3.0 * dt.min(0.1)).exp();
                     life.smite(&world.grid, x, y, game.brush_radius, strength, only);
+                    // The people's numbers live in the civilisation; until they settle, the brush strikes them too.
+                    if let Some(c) = game.civ.as_mut()
+                        && only.is_none_or(|id| id == c.people) {
+                            let hits = life.brush_hits(&world.grid, x, y, game.brush_radius);
+                            c.smite(&hits, strength);
+                        }
                 }
             }
         }
@@ -212,6 +237,12 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     // Rust: Color32::WHITE is an associated constant on the Color32 type.
     painter.image(tex, rect, uv, Color32::WHITE);
     let xf = herds::ViewXf { cx, cy, zoom, rect };
+    // Polities tint the political map (the texture is rebuilt in the background when borders change).
+    if let Some(c) = game.civ.as_ref()
+        && let Some(ptex) = game.layers.polities(&ctx, world, c, now, texel_px)
+        && game.mode == MapMode::Political {
+            painter.image(ptex, rect, uv, Color32::WHITE);
+        }
     // Atlas-style latitude/longitude grid on the political map.
     if game.mode == MapMode::Political {
         draw_graticule(&painter, world, xf);
@@ -225,17 +256,49 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
     {
         painter.image(otex, rect, uv, Color32::WHITE);
     }
+    // Or a civilisation overlay (technology, cultures, population, who knows a technique).
+    if let (Some(kind), Some(c)) = (game.civ_overlay, game.civ.as_ref())
+        && let Some(otex) = game.layers.civ_overlay(&ctx, world, c, kind, now, texel_px) {
+            painter.image(otex, rect, uv, Color32::WHITE);
+        }
     // Selection highlight drawn on top with the same mapping.
     if let Some(sel) = game.selection
         && let Some(stex) = game.layers.selection(&ctx, world, sel, texel_px) {
             painter.image(stex, rect, uv, Color32::WHITE);
         }
 
-    draw_labels(&painter, world, &game.layers.labels, game.mode, game.selection, xf);
+    // Names: seas and lands first, then polities (political map), then towns; none overlap.
+    let mut placed: Vec<Rect> = Vec::new();
+    draw_labels(&painter, world, &game.layers.labels, game.mode, game.selection, xf, &mut placed);
+    if let Some(c) = game.civ.as_ref() {
+        let sel_polity = match game.civ_sel {
+            Some(crate::state::CivSel::Polity(p)) => Some(p),
+            _ => None,
+        };
+        let sel_town = match game.civ_sel {
+            Some(crate::state::CivSel::Settlement(t)) => Some(t),
+            _ => None,
+        };
+        if game.mode == MapMode::Political
+            && let Some(t) = &game.layers.territory {
+                draw_polity_labels(&painter, world, c, t, sel_polity, xf, &mut placed);
+            }
+        draw_settlements(&painter, world, c, game.mode, sel_town, xf, &mut placed, &mut game.settlement_hits);
+    } else {
+        game.settlement_hits.clear();
+    }
 
     // Herds and flocks, when zoomed in far enough.
     if let Some(life) = &game.life {
         herds::draw(&painter, world, life, xf, game.sim.anim, game.species_sel, game.people_art.as_ref(), &mut game.herd_hits);
+        // Name the town under the cursor.
+        if game.tool == Tool::Select && !placing
+            && let (Some(p), Some(c)) = (pointer, game.civ.as_ref())
+            && let Some(sid) = herds::hit(&game.settlement_hits, p) {
+                let s = &c.settlements[sid as usize];
+                tooltip(&painter, p, &format!("{} · {} of {}", s.name, s.kind().label().to_lowercase(), crate::ui::approx(s.pop as f64)));
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
         // Name the species under the cursor (in Select mode).
         if game.tool == Tool::Select && !placing
             && let Some(id) = pointer.and_then(|p| herds::hit(&game.herd_hits, p)) {
@@ -281,12 +344,16 @@ pub fn show(ui: &mut egui::Ui, game: &mut Game, dt: f32, now: f64) {
 
 // Colour scale for the life overlay, in the bottom-left corner of the map.
 fn draw_legend(painter: &egui::Painter, game: &Game, rect: Rect) {
+    // The civilisation overlay's legend if one is showing, else the life overlay's.
+    let (legend, title) = match game.civ_overlay {
+        Some(k) => (&game.layers.civ_legend, k.label()),
+        None => (&game.layers.overlay_legend, game.overlay.label().to_string()),
+    };
     // Rust: let-else with a reference pattern: `Some(l)` borrows the legend inside the Option.
-    let Some(l) = &game.layers.overlay_legend else { return };
-    if game.overlay == life::render::Overlay::Off {
+    let Some(l) = legend else { return };
+    if game.civ_overlay.is_none() && game.overlay == life::render::Overlay::Off {
         return;
     }
-    let title = game.overlay.label();
     let origin = rect.left_bottom() + Vec2::new(12.0, -54.0);
     let bg = Rect::from_min_size(origin, Vec2::new(210.0, 44.0));
     painter.rect_filled(bg, 4.0, Color32::from_black_alpha(170));
@@ -355,6 +422,7 @@ fn draw_labels(
     mode: MapMode,
     selection: Option<u32>,
     xf: herds::ViewXf,
+    placed: &mut Vec<Rect>,
 ) {
     let rect = xf.rect;
     let w = world.grid.width as f32;
@@ -376,8 +444,7 @@ fn draw_labels(
     // Selected feature first, then by priority, then biggest first.
     // Rust: tuples sort element by element, which gives a multi-level sort. false < true, so the selected feature (false) comes first.
     order.sort_by_key(|f| (selection != Some(f.id), priority(f.kind), std::cmp::Reverse(f.cells)));
-    // Letter boxes already drawn, for overlap checks.
-    let mut placed: Vec<Rect> = Vec::new();
+    // `placed` holds the letter boxes already drawn, for overlap checks.
     let period = w * xf.zoom;
     for f in order {
         let selected = selection == Some(f.id);
@@ -595,3 +662,207 @@ fn stroke_run(painter: &egui::Painter, pts: &[Pos2], wd: f32, rgb: [u8; 3]) {
     painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(wd.max(1.0), color)));
 }
 
+
+
+// A small dark tooltip next to the cursor.
+fn tooltip(painter: &egui::Painter, at: Pos2, text: &str) {
+    let p = at + Vec2::new(14.0, -6.0);
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(14.0), Color32::WHITE);
+    let bg = Rect::from_min_size(p - Vec2::new(4.0, 2.0), galley.size() + Vec2::new(8.0, 4.0));
+    painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
+    painter.galley(p, galley, Color32::WHITE);
+}
+
+// Polity names in spaced Roman capitals, curving through their territory.
+fn draw_polity_labels(
+    painter: &egui::Painter,
+    world: &World,
+    c: &civ::Civ,
+    t: &civ::territory::Territory,
+    selected: Option<u32>,
+    xf: herds::ViewXf,
+    placed: &mut Vec<Rect>,
+) {
+    let painter = painter.with_clip_rect(xf.rect);
+    let w = world.grid.width as f32;
+    let period = w * xf.zoom;
+    // Biggest first, the selected one before all.
+    let mut order: Vec<&civ::Polity> = c.living_polities().filter(|p| t.labels.get(p.id as usize).is_some_and(|l| l.is_some())).collect();
+    order.sort_by(|a, b| (selected != Some(a.id)).cmp(&(selected != Some(b.id))).then(b.regions.cmp(&a.regions)));
+    for p in order {
+        let Some(path) = t.labels[p.id as usize].as_ref() else { continue };
+        let is_sel = selected == Some(p.id);
+        let text = p.name.to_uppercase();
+        let col = t.colors.get(p.id as usize).copied().unwrap_or(p.color);
+        // Ink in a deep shade of the polity's own colour, on a parchment halo.
+        let fg = if is_sel { Color32::from_rgb(120, 70, 0) } else { Color32::from_rgb(col[0] / 3, col[1] / 3, col[2] / 3) };
+        let halo = Color32::from_rgba_unmultiplied(240, 230, 205, 150);
+        let tracking = 0.45;
+        let font_at = |sz: f32| fonts::font(fonts::ROMAN, sz);
+        let reference = 32.0;
+        let widths: Vec<f32> = text.chars().map(|ch| painter.layout_no_wrap(ch.to_string(), font_at(reference), fg).size().x / reference).collect();
+        let n = widths.len().max(1) as f32;
+        let em_width: f32 = widths.iter().sum::<f32>() + tracking * (n - 1.0);
+        let line: Vec<Pos2> = path.points.iter().map(|q| xf.to_screen(q[0], q[1])).collect();
+        let len: f32 = line.windows(2).map(|s| s[0].distance(s[1])).sum();
+        let size = (path.thickness * xf.zoom * 0.33).min(28.0).min(0.95 * len / em_width);
+        if size < 10.0 && !is_sel {
+            continue;
+        }
+        let size = size.max(10.0);
+        let total = em_width * size;
+        let mut glyphs: Vec<Glyph> = Vec::new();
+        let mut at = (len - total) / 2.0;
+        for (ch, cw) in text.chars().zip(&widths) {
+            let gw = cw * size;
+            let (q, angle) = point_on(&line, at + gw / 2.0);
+            if !ch.is_whitespace() {
+                glyphs.push(Glyph { galley: painter.layout_no_wrap(ch.to_string(), font_at(size), fg), centre: q, angle });
+            }
+            at += gw + tracking * size;
+        }
+        let base_x = line.first().map(|q| q.x).unwrap_or(0.0);
+        let k0 = ((xf.rect.left() - base_x - len) / period).floor() as i32 - 1;
+        let k1 = ((xf.rect.right() - base_x) / period).ceil() as i32 + 1;
+        for k in k0..=k1 {
+            let shift = Vec2::new(k as f32 * period, 0.0);
+            let boxes: Vec<Rect> = glyphs.iter().map(|g| Rect::from_center_size(g.centre + shift, Vec2::splat(size * 0.8))).collect();
+            if !boxes.iter().any(|b| xf.rect.intersects(*b)) {
+                continue;
+            }
+            if !is_sel && boxes.iter().any(|b| placed.iter().any(|q| q.intersects(*b))) {
+                continue;
+            }
+            placed.extend(boxes);
+            for g in &glyphs {
+                draw_glyph(&painter, g, shift, fg, halo, size);
+            }
+        }
+    }
+}
+
+/// Settlements as atlas symbols with their names: a dot for a village, a
+/// ring for a town, a square for a city (with a ring for a great city), and
+/// a star-in-circle for a capital. Smaller places appear as you zoom in.
+#[allow(clippy::too_many_arguments)]
+fn draw_settlements(
+    painter: &egui::Painter,
+    world: &World,
+    c: &civ::Civ,
+    mode: MapMode,
+    selected: Option<u32>,
+    xf: herds::ViewXf,
+    placed: &mut Vec<Rect>,
+    hits: &mut Vec<(Pos2, f32, u32)>,
+) {
+    use civ::Kind;
+    hits.clear();
+    let painter = painter.with_clip_rect(xf.rect);
+    let g = world.grid;
+    let w = g.width as f32;
+    let region_px = c.land_cell() as f32 * xf.zoom;
+    let political = mode == MapMode::Political;
+    let (ink, paper) = if political {
+        (Color32::from_rgb(58, 42, 28), Color32::from_rgb(240, 230, 205))
+    } else {
+        (Color32::from_rgb(250, 246, 236), Color32::from_rgb(20, 20, 24))
+    };
+    // Biggest first, so their names win the space.
+    let mut towns: Vec<&civ::Settlement> = c.living_settlements().collect();
+    towns.sort_by(|a, b| (selected != Some(a.id)).cmp(&(selected != Some(b.id))).then(b.pop.total_cmp(&a.pop)));
+    for s in towns {
+        let capital = c.is_capital(s.id);
+        let kind = s.kind();
+        // How zoomed in you must be to see this kind of place (capitals show a little sooner).
+        let need = match kind {
+            Kind::Metropolis | Kind::GreatCity => 0.0,
+            Kind::City => 14.0,
+            Kind::Town => 26.0,
+            Kind::Village => 46.0,
+        } * if capital { 0.6 } else { 1.0 };
+        if region_px < need && selected != Some(s.id) {
+            continue;
+        }
+        let (x, y) = g.xy(s.cell as usize);
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        // The copy of the map nearest the view centre.
+        let x = x + ((xf.cx - x) / w).round() * w;
+        let at = xf.to_screen(x, y);
+        if !xf.rect.expand(60.0).contains(at) {
+            continue;
+        }
+        let r = match kind {
+            Kind::Village => 2.2,
+            Kind::Town => 3.2,
+            Kind::City => 3.8,
+            Kind::GreatCity | Kind::Metropolis => 4.6,
+        };
+        let line = Stroke::new(1.2, paper);
+        if capital {
+            painter.circle_filled(at, r + 2.6, paper);
+            painter.circle_stroke(at, r + 2.0, Stroke::new(1.3, ink));
+            star(&painter, at, r + 0.6, ink);
+        } else {
+            match kind {
+                Kind::Village => {
+                    painter.circle_filled(at, r + 1.0, paper);
+                    painter.circle_filled(at, r, ink);
+                }
+                Kind::Town => {
+                    painter.circle_filled(at, r + 1.0, paper);
+                    painter.circle_stroke(at, r - 0.4, Stroke::new(1.6, ink));
+                }
+                _ => {
+                    let sq = Rect::from_center_size(at, Vec2::splat(r * 1.7));
+                    painter.rect_filled(sq.expand(1.2), 1.0, paper);
+                    painter.rect_filled(sq, 0.5, ink);
+                    if kind >= Kind::GreatCity {
+                        painter.circle_stroke(at, r + 2.8, Stroke::new(1.0, ink));
+                        painter.circle_stroke(at, r + 3.8, line);
+                    }
+                }
+            }
+        }
+        hits.push((at, r + 4.0, s.id));
+        // The name, to the right of the symbol, unless it would overlap another.
+        let (family, size) = match kind {
+            _ if capital => (fonts::ROMAN, if kind >= Kind::City { 13.0 } else { 11.5 }),
+            Kind::GreatCity | Kind::Metropolis => (fonts::ROMAN, 12.5),
+            Kind::City => (fonts::GARAMOND, 14.0),
+            Kind::Town => (fonts::GARAMOND, 12.5),
+            Kind::Village => (fonts::GARAMOND_ITALIC, 11.5),
+        };
+        let text = if family == fonts::ROMAN { s.name.to_uppercase() } else { s.name.clone() };
+        let fg = if selected == Some(s.id) { Color32::from_rgb(255, 214, 90) } else { ink };
+        let galley = painter.layout_no_wrap(text, fonts::font(family, size), fg);
+        let pos = at + Vec2::new(r + 4.5, -galley.size().y / 2.0);
+        let bbox = Rect::from_min_size(pos, galley.size()).shrink(1.0);
+        if selected != Some(s.id) && placed.iter().any(|q| q.intersects(bbox)) {
+            continue;
+        }
+        placed.push(bbox);
+        // A soft halo behind the letters for legibility on any ground.
+        let halo = if political { Color32::from_rgba_unmultiplied(240, 230, 205, 170) } else { Color32::from_black_alpha(140) };
+        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            painter.galley_with_override_text_color(pos + Vec2::new(dx, dy), galley.clone(), halo);
+        }
+        painter.galley(pos, galley, fg);
+    }
+}
+
+// A five-pointed star (for capitals).
+fn star(painter: &egui::Painter, at: Pos2, r: f32, color: Color32) {
+    // Rust: build the ten points of the star (outer and inner corners alternating) with an iterator over 0..10.
+    let pts: Vec<Pos2> = (0..10)
+        .map(|k| {
+            let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+            let rr = if k % 2 == 0 { r } else { r * 0.45 };
+            at + Vec2::new(a.cos() * rr, a.sin() * rr)
+        })
+        .collect();
+    // A star isn't convex, so draw it as five triangles around the centre.
+    for k in 0..5 {
+        let tri = vec![at, pts[(2 * k + 9) % 10], pts[2 * k], pts[2 * k + 1]];
+        painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+    }
+}

@@ -7,7 +7,11 @@ use life::render::Overlay;
 use bevy::prelude::Resource;
 // Rust: `self` in an import list imports the module itself too, so both `egui::Foo` and `ColorImage` work.
 use bevy_egui::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use std::collections::{HashMap, HashSet};
+use civ::render::CivOverlay;
+use civ::territory::{CostMap, Territory};
+use civ::Civ;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use worldgen::labels::LabelPath;
 use worldgen::render::{self, MapMode};
 use worldgen::rivers::RiverPath;
@@ -162,6 +166,10 @@ impl Lod {
     }
 }
 
+/// What the background territory job hands back: territory, and its texture's pixels, width and height.
+// Rust: a type alias gives a long type a short name; it's the same type, not a new one.
+pub type TerritoryResult = (Territory, Vec<u8>, usize, usize);
+
 /// Everything drawn for the map: textures for each map mode and overlay, the
 /// water mask they share, and vector data (rivers, label curves).
 // Rust: derive(Default) works because every field type has its own default (empty maps and sets, None, 0).
@@ -188,6 +196,18 @@ pub struct Layers {
     pub vectors_key: Option<u64>,
     /// Bumped whenever the world's derived data changes wholesale.
     pub version: u64,
+    /// Travel effort and the coastline wiggle for territory, built once per world version.
+    pub costs: Option<(u64, Arc<CostMap>, Arc<worldgen::render::Warp>)>,
+    /// Polities cell by cell (with colours and label curves), and its texture for the political map.
+    pub territory: Option<Territory>,
+    pub territory_job: Option<Job<TerritoryResult>>,
+    pub territory_started: f64,
+    pub polity_tex: Option<Lod>,
+    /// Civilisation overlay texture, its legend, and what it was drawn for (overlay, changes, version).
+    pub civ_tex: Option<Lod>,
+    pub civ_legend: Option<life::render::Legend>,
+    pub civ_key: Option<(CivOverlay, u64, u64)>,
+    pub civ_at: f64,
 }
 
 // Map textures: smooth filtering, and Repeat wrapping so the map tiles east-west.
@@ -316,6 +336,65 @@ impl Layers {
         self.overlay.as_ref().map(|t| t.pick(texel_px * 2.0))
     }
 
+    /// The polities texture for the political map, recomputed in the background
+    /// when borders change (at most about once a second).
+    pub fn polities(&mut self, ctx: &egui::Context, world: &World, civ: &Civ, now: f64, texel_px: f32) -> Option<egui::TextureId> {
+        if self.water_half.is_empty() || !civ.is_ready() {
+            return None;
+        }
+        // Travel costs and the wiggle depend only on the world.
+        if self.costs.as_ref().is_none_or(|c| c.0 != self.version) {
+            self.costs = Some((self.version, Arc::new(CostMap::new(world)), Arc::new(worldgen::render::Warp::new(world))));
+            self.territory = None;
+        }
+        // A finished computation: install it.
+        if let Some(job) = &self.territory_job
+            && let Some((t, px, w, h)) = job.poll() {
+                self.territory_job = None;
+                self.territory = Some(t);
+                self.polity_tex = Some(Lod::build(ctx, "polities", px, w, h, MAP_TEX, self.polity_tex.take()));
+            }
+        let stale = self.territory.as_ref().is_none_or(|t| t.version != civ.borders);
+        if stale && self.territory_job.is_none() && now - self.territory_started > 0.8 {
+            // Rust: clone the Arcs (cheap) and the half-size water mask so the background thread owns its inputs.
+            let (_, costs, warp) = self.costs.clone().unwrap();
+            let seeds = civ.seeds(civ.land_cell());
+            let water = self.water_half.clone();
+            let s = render::detail_scale(&world.grid);
+            let (w, h) = (world.grid.width * s / 2, world.grid.height * s / 2);
+            let sp = (s / 2).max(1);
+            self.territory_started = now;
+            self.territory_job = Some(Job::spawn(move |_| {
+                let t = civ::territory::compute(&costs, &seeds);
+                let px = civ::render::polities(&costs.grid, &t, &warp, &water, w, h, sp);
+                (t, px, w, h)
+            }));
+        }
+        // The texture has half the map's texels, so each covers twice the screen pixels.
+        self.polity_tex.as_ref().map(|t| t.pick(texel_px * 2.0))
+    }
+
+    /// A civilisation overlay texture (technology, cultures…), redrawn at most twice a second.
+    #[allow(clippy::too_many_arguments)]
+    pub fn civ_overlay(&mut self, ctx: &egui::Context, world: &World, civ: &Civ, kind: CivOverlay, now: f64, texel_px: f32) -> Option<egui::TextureId> {
+        if self.water_half.is_empty() || !civ.is_ready() {
+            return None;
+        }
+        let key = (kind, civ.changes, self.version);
+        let same_view = matches!(self.civ_key, Some((k, ..)) if k == kind);
+        let due = !same_view || (self.civ_key != Some(key) && now - self.civ_at > 0.5);
+        if due || self.civ_tex.is_none() {
+            let s = render::detail_scale(&world.grid);
+            let (w, h) = (world.grid.width * s / 2, world.grid.height * s / 2);
+            let (px, legend) = civ::render::overlay(world, civ, kind, &self.water_half, w, h);
+            self.civ_tex = Some(Lod::build(ctx, "civ-overlay", px, w, h, MAP_TEX, self.civ_tex.take()));
+            self.civ_legend = legend;
+            self.civ_key = Some(key);
+            self.civ_at = now;
+        }
+        self.civ_tex.as_ref().map(|t| t.pick(texel_px * 2.0))
+    }
+
     /// Highlight overlay for the selected feature.
     pub fn selection(&mut self, ctx: &egui::Context, world: &World, sel: u32, texel_px: f32) -> Option<egui::TextureId> {
         // Rust: tuples compare with == element by element, which makes them handy as cache keys.
@@ -346,6 +425,23 @@ impl Layers {
         }
         self.selection.as_ref().map(|t| t.pick(texel_px))
     }
+}
+
+/// What's selected among the civilisations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CivSel {
+    Polity(u32),
+    Settlement(u32),
+    Culture(u32),
+}
+
+/// Which entries the chronicle window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChronicleFilter {
+    Notable,
+    All,
+    /// Only those about whatever is selected.
+    Selected,
 }
 
 #[derive(Resource)]
@@ -402,6 +498,27 @@ pub struct Game {
     pub painter: crate::painter::Painter,
     /// Textures of the living people's portrait and icon.
     pub people_art: Option<crate::designer::PeopleArt>,
+    /// The people's civilisations (from the moment they are placed).
+    pub civ: Option<Civ>,
+    /// The local language model that names things and writes the chronicle.
+    pub scribe: crate::scribe::Scribe,
+    pub civ_sel: Option<CivSel>,
+    pub civ_rename: String,
+    /// A civilisation overlay (technology, cultures…) in place of the life overlay.
+    pub civ_overlay: Option<CivOverlay>,
+    pub chronicle_open: bool,
+    /// The progress window (how advanced civilisation is).
+    pub progress_open: bool,
+    pub chronicle_filter: ChronicleFilter,
+    /// Pause when a turning point of history happens.
+    pub auto_pause: bool,
+    /// Turning points waiting to be shown, and the one on screen.
+    pub events: VecDeque<u64>,
+    pub event_card: Option<u64>,
+    /// Time has been slowed for the first village (done once per world).
+    pub slowed: bool,
+    /// Where settlements were drawn last frame (screen position, radius, id), for clicks and hovering.
+    pub settlement_hits: Vec<(egui::Pos2, f32, u32)>,
 }
 
 // A new seed from the current time.
@@ -471,6 +588,19 @@ impl Default for Game {
             designer: Default::default(),
             painter: Default::default(),
             people_art: None,
+            civ: None,
+            scribe: Default::default(),
+            civ_sel: None,
+            civ_rename: String::new(),
+            civ_overlay: None,
+            chronicle_open: false,
+            progress_open: false,
+            chronicle_filter: ChronicleFilter::Notable,
+            auto_pause: true,
+            events: VecDeque::new(),
+            event_card: None,
+            slowed: false,
+            settlement_hits: Vec::new(),
         }
     }
 }
@@ -486,12 +616,25 @@ impl Game {
 
     // Install a new world and reset everything tied to the old one. Without
     // `life` (a new world, or a Milestone 1 save), life is generated in the background.
-    pub fn set_world(&mut self, world: World, life: Option<Biosphere>) {
+    pub fn set_world(&mut self, world: World, life: Option<Biosphere>, civ: Option<Civ>) {
+        let mut world = world;
+        // Saves from before Milestone 4 have no geology yet.
+        world.ensure_geology();
         self.files.save_name = default_save_name(&world);
+        self.civ = None;
         match life {
             Some(mut b) => {
                 // Saves don't store the regional environment; rebuild it from the world.
                 b.refresh_env(&world);
+                // Civilisation: rebuild what isn't saved, or begin one for a people placed before Milestone 4.
+                self.civ = match civ {
+                    Some(mut c) => {
+                        c.prepare(&world, &b);
+                        Some(c)
+                    }
+                    None => Civ::begin(&world, &mut b),
+                };
+                self.slowed = self.civ.as_ref().is_some_and(|c| c.settled());
                 self.life = Some(b);
                 self.life_job = None;
             }
@@ -504,6 +647,12 @@ impl Game {
         }
         self.world = Some(world);
         self.species_sel = None;
+        self.civ_sel = None;
+        self.events.clear();
+        self.event_card = None;
+        self.layers.territory = None;
+        self.layers.territory_job = None;
+        self.layers.polity_tex = None;
         self.confirm_exterminate = None;
         // Chosen homelands belonged to the old world; the drawing and portraits are kept.
         self.designer.homes.clear();
@@ -530,6 +679,7 @@ impl Game {
         self.confirm_exterminate = None;
         if id.is_some() {
             self.selection = None;
+            self.civ_sel = None;
         }
         if let (Some(id), Some(b)) = (id, &self.life) {
             self.species_rename = b.species[id as usize].name.clone();
@@ -546,11 +696,38 @@ impl Game {
         self.selection = id;
         if id.is_some() {
             self.species_sel = None;
+            self.civ_sel = None;
         }
         // Rust: matching a tuple of Options checks both at once; `&self.world` borrows rather than moves.
         if let (Some(id), Some(w)) = (id, &self.world) {
             self.rename_buf = w.features[id as usize].name.clone();
         }
+    }
+}
+
+impl Game {
+    /// Select a polity, settlement or culture (clearing other selections) and preload its name for renaming.
+    pub fn select_civ(&mut self, sel: Option<CivSel>) {
+        self.civ_sel = sel;
+        if sel.is_some() {
+            self.selection = None;
+            self.species_sel = None;
+        }
+        if let (Some(sel), Some(c)) = (sel, &self.civ) {
+            // Rust: each arm reads the current name of the selected thing (or an empty string if it's gone).
+            self.civ_rename = match sel {
+                CivSel::Polity(id) => c.polities.get(id as usize).map(|p| p.name.clone()),
+                CivSel::Settlement(id) => c.settlements.get(id as usize).map(|s| s.name.clone()),
+                CivSel::Culture(id) => c.cultures.get(id as usize).map(|c| c.name.clone()),
+            }
+            .unwrap_or_default();
+        }
+    }
+
+    /// Whether the people have settled, so the world is theirs: no more
+    /// terrain editing, and the people can't be smitten.
+    pub fn world_settled(&self) -> bool {
+        self.civ.as_ref().is_some_and(|c| c.settled())
     }
 }
 

@@ -139,6 +139,7 @@ fn found(b: &mut Biosphere, rng: &mut Rng, used: &mut HashSet<String>, lm: u32, 
         range: 0,
         suit: Vec::new(),
         people: None,
+        managed: false,
     };
     s.refresh_suit(&b.env);
     seed_population(&b.env, &mut s, home, lm);

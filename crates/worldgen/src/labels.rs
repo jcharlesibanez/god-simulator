@@ -63,8 +63,10 @@ pub fn label_paths(world: &World) -> Vec<Option<LabelPath>> {
         .collect()
 }
 
-// Fits a label curve through the cells `pts` of one feature, passing near `anchor`.
-fn fit(pts: &[[f32; 2]], anchor: [f32; 2]) -> Option<LabelPath> {
+/// Fits a label curve through the cells `pts` of one area (a feature, or a
+/// polity's territory), passing near `anchor`. Points are cell centres, with
+/// `x` unwrapped around the anchor.
+pub fn fit(pts: &[[f32; 2]], anchor: [f32; 2]) -> Option<LabelPath> {
     if pts.len() < 12 {
         return None;
     }

@@ -169,3 +169,30 @@ fn biomes_are_varied() {
     // A Medium Earth-like world should show most biomes.
     assert!(kinds.len() >= 11, "only {} biomes: {kinds:?}", kinds.len());
 }
+
+#[test]
+fn geology_covers_the_land_and_varies() {
+    let w = generate(&small(9));
+    let geo = &w.geology;
+    assert!(geo.is_ready(w.grid.len()));
+    let land: Vec<usize> = (0..w.grid.len()).filter(|&i| !w.is_water(i)).collect();
+    // Every land cell has bedrock, and no water cell does.
+    // Rust: `iter().all(..)` is true only if the closure holds for every element.
+    assert!(land.iter().all(|&i| geo.bedrock[i] != geology::NO_MINERAL));
+    assert!((0..w.grid.len()).filter(|&i| w.is_water(i)).all(|i| geo.bedrock[i] == geology::NO_MINERAL));
+    // Deposits are scattered: present, but on a minority of the land.
+    let with_deposit = land.iter().filter(|&&i| geo.deposit[i] != geology::NO_MINERAL).count();
+    let share = with_deposit as f32 / land.len() as f32;
+    assert!(share > 0.03 && share < 0.6, "deposits on {share:.2} of the land");
+    // At least one ore and one clay actually occur somewhere.
+    let occurs = |test: &dyn Fn(&geology::Props) -> bool| {
+        land.iter().any(|&i| geo.deposit[i] != geology::NO_MINERAL && test(&geo.minerals[geo.deposit[i] as usize].props))
+    };
+    assert!(occurs(&|p| p.reducible > 0.0), "no ore anywhere");
+    assert!(occurs(&|p| p.plasticity > 0.5), "no clay anywhere");
+    // Same seed, same geology; another seed, another catalogue.
+    let again = generate(&small(9));
+    assert_eq!(geo.deposit, again.geology.deposit);
+    let other = generate(&small(10));
+    assert_ne!(geo.minerals[0].props, other.geology.minerals[0].props);
+}

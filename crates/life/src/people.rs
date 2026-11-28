@@ -188,6 +188,7 @@ impl Biosphere {
             suit: Vec::new(),
             // Rust: Box::new puts the record on the heap, so the many species without one only pay for a pointer.
             people: Some(Box::new(people)),
+            managed: false,
         };
         s.refresh_suit(&self.env);
         for &home in homes {
